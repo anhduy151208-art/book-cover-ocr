@@ -3,7 +3,7 @@ Giao diện (Duy) nối với backend book_cover_ocr (Kiệt).
 
 Cài trên Colab:
   !apt-get -qq install -y tesseract-ocr tesseract-ocr-vie
-  !pip install -q gradio pytesseract opencv-python-headless numpy underthesea rapidfuzz pillow
+  !pip install -q gradio pytesseract opencv-python-headless numpy underthesea rapidfuzz pillow requests
 Chạy:  !python app.py   (để cùng thư mục với book_cover_ocr_kiet.py hoặc book_cover_ocr.py)
 Dữ liệu sách riêng: đặt books.json (danh sách dict giống SAMPLE_BOOKS) cùng thư mục.
 """
@@ -69,6 +69,7 @@ def online_fallback(text, min_score=60, from_ocr=True):
             "matched_keywords": [],
         })
     return items
+
 
 # ---------------- Kiểm tra môi trường ----------------
 def check_env():
@@ -152,6 +153,11 @@ def recognize(img, fast, min_score):
     if res:  # giữ kết quả phụ chỉ khi gần với kết quả đầu và có từ khóa khớp thật
         top = res[0]["score"]
         res = [res[0]] + [r for r in res[1:] if r["score"] >= max(min_score, top - 15) and r["matched_keywords"]]
+    if not res or res[0]["score"] < 75:  # không có hoặc kém chắc chắn -> tra online
+        online = online_fallback(text, min_score=min_score)
+        seen = {bco.normalize(x["book"]["title"]) for x in res}
+        res = res + [x for x in online if bco.normalize(x["book"]["title"]) not in seen]
+        res.sort(key=lambda x: x["score"], reverse=True)
     return {"text": text, "conf": conf, "keywords": kws, "results": res[:3],
             "t_ocr": t_ocr, "t_search": time.perf_counter() - t1}
 
@@ -260,6 +266,9 @@ def search(q):
     if not q or not q.strip():
         return EMPTY
     results = bco.search_by_query(q, books=BOOKS, top_k=5)
+    if not results or results[0]["score"] < 75:
+        online = online_fallback(q, from_ocr=False)
+        results = sorted(results + online, key=lambda x: x["score"], reverse=True)[:5]
     if not results:
         return banner("❓ Không tìm thấy sách phù hợp.", "low")
     return "".join(book_card(x, top=(i == 0)) for i, x in enumerate(results))
