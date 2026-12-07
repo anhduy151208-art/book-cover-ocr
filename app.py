@@ -1,0 +1,266 @@
+"""App demo: ảnh bìa sách -> OCR (Tesseract) -> từ khóa (underthesea) -> tìm sách.
+Giao diện (Duy) nối với backend book_cover_ocr (Kiệt).
+
+Cài trên Colab:
+  !apt-get -qq install -y tesseract-ocr tesseract-ocr-vie
+  !pip install -q gradio pytesseract opencv-python-headless numpy underthesea rapidfuzz pillow
+Chạy:  !python app.py   (để cùng thư mục với book_cover_ocr_kiet.py hoặc book_cover_ocr.py)
+Dữ liệu sách riêng: đặt books.json (danh sách dict giống SAMPLE_BOOKS) cùng thư mục.
+"""
+import html
+import os
+import shutil
+import time
+import traceback
+
+import gradio as gr
+
+try:
+    import book_cover_ocr as bco
+except ImportError:
+    import book_cover_ocr_kiet as bco
+
+BOOKS_FILE = os.environ.get("BOOKS_JSON", "books.json")
+BOOKS = bco.load_books(BOOKS_FILE) if os.path.exists(BOOKS_FILE) else bco.load_books()
+esc = html.escape
+
+# ---------------- Kiểm tra môi trường ----------------
+def check_env():
+    warns = []
+    if not shutil.which("tesseract"):
+        warns.append("Chưa cài Tesseract. Chạy: !apt-get -qq install -y tesseract-ocr tesseract-ocr-vie")
+    else:
+        try:
+            import pytesseract
+            if "vie" not in pytesseract.get_languages():
+                warns.append("Thiếu gói tiếng Việt (vie) cho Tesseract, chữ có dấu sẽ đọc sai. "
+                             "Chạy: !apt-get -qq install -y tesseract-ocr-vie")
+        except Exception:
+            pass
+    return warns
+
+
+ENV_WARNINGS = check_env()
+try:  # nạp sẵn underthesea để lần quét đầu không bị chậm
+    bco.extract_keywords("khởi động", k=1)
+except Exception as e:
+    ENV_WARNINGS.append(f"underthesea chưa dùng được: {e}")
+
+# ---------------- Xử lý: làm sạch từ khóa, tìm sách ----------------
+# Những từ hay in trên bìa nhưng không nói gì về tên sách (so khớp không dấu)
+STOP = set("""ban dich duoc doc viet nam yeu thich hien nay nxb nha xuat tai lan thu new edition
+bestseller best seller first news international tac gia tong hop tp hcm hn cuon sach hay nhat moi
+thoi dai dua den thanh cong""".split())
+
+
+def clean_keywords(cands, limit=12):
+    """Bỏ từ khóa quá ngắn, toàn từ in trên bìa, hoặc nằm trọn trong cụm dài hơn."""
+    out = []
+    for c in cands:
+        n = bco.normalize(c)
+        toks = [bco.strip_accents(t) for t in n.split()]
+        if not toks or all(t in STOP for t in toks):
+            continue
+        if sum(len(t) for t in toks) < 4 or (len(toks) == 1 and toks[0].isdigit()):
+            continue
+        if n not in out:
+            out.append(n)
+    out = [p for p in out if not any(p != q and f" {p} " in f" {q} " for q in out)]
+    return out[:limit]
+
+
+def search_pass(text, min_score):
+    """Từ khóa = cụm danh từ (underthesea) + từng dòng chữ trên bìa (thường là tên sách/tác giả)."""
+    nouns = bco.extract_keywords(text, k=12)
+    lines = [l for l in text.splitlines() if 2 <= len(l.split()) <= 7]
+    kws = clean_keywords(nouns + lines)
+    res = bco.search_books(kws, raw_text=text, books=BOOKS, top_k=5, min_score=min_score)
+    return kws, res
+
+
+def merge_lines(a, b):
+    seen = {bco.normalize(l) for l in a.splitlines()}
+    extra = [l for l in b.splitlines() if bco.normalize(l) not in seen]
+    return "\n".join(a.splitlines() + extra)
+
+
+def recognize(img, fast, min_score):
+    t0 = time.perf_counter()
+    r1 = bco.extract_text_with_confidence(img, smart_retry=not fast)
+    text, conf = r1["text"], r1["confidence"]
+    t_ocr = time.perf_counter() - t0
+    if not text.strip():
+        return None
+    t1 = time.perf_counter()
+    kws, res = search_pass(text, min_score)
+    # Chưa chắc chắn -> OCR lần 2 kiểu "rải rác" (tốt cho chữ nghệ thuật), gộp dòng chữ rồi tìm lại
+    if not fast and (not res or res[0]["score"] < 85):
+        t2 = time.perf_counter()
+        r2 = bco.extract_text_with_confidence(img, config=bco.SPARSE_CONFIG, smart_retry=False)
+        t_ocr += time.perf_counter() - t2
+        if r2["text"].strip():
+            merged = merge_lines(text, r2["text"])
+            kws2, res2 = search_pass(merged, min_score)
+            if res2 and (not res or res2[0]["score"] > res[0]["score"]):
+                text, kws, res = merged, kws2, res2
+    if res:  # giữ kết quả phụ chỉ khi gần với kết quả đầu và có từ khóa khớp thật
+        top = res[0]["score"]
+        res = [res[0]] + [r for r in res[1:] if r["score"] >= max(min_score, top - 15) and r["matched_keywords"]]
+    return {"text": text, "conf": conf, "keywords": kws, "results": res[:3],
+            "t_ocr": t_ocr, "t_search": time.perf_counter() - t1}
+
+
+# ---------------- Giao diện ----------------
+CSS = """
+<style>
+#scan-btn{font-size:18px!important;font-weight:700!important;padding:14px 0!important}
+.bk-card{border:1px solid rgba(128,128,128,.35);border-radius:16px;padding:16px 20px;margin-bottom:12px;line-height:1.5}
+.bk-card.top{border:2px solid rgba(99,102,241,.7);padding:20px 24px}
+.bk-label{font-size:12px;letter-spacing:.08em;text-transform:uppercase;opacity:.65;margin:12px 0 6px}
+.bk-title{font-size:22px;font-weight:700;margin:2px 0}
+.bk-card.top .bk-title{font-size:26px}
+.bk-sub{opacity:.7;font-size:14px}
+.bk-meta{font-size:14px;opacity:.85;margin-top:6px}
+.bk-chip{display:inline-block;padding:3px 11px;margin:3px 6px 3px 0;border-radius:999px;font-size:13px;
+ background:rgba(99,102,241,.15);border:1px solid rgba(99,102,241,.4)}
+.bk-chip.g{background:rgba(16,185,129,.18);border-color:rgba(16,185,129,.5)}
+.bk-score{float:right;font-weight:700;font-size:14px;padding:3px 12px;border-radius:999px;background:rgba(16,185,129,.2);border:1px solid rgba(16,185,129,.5)}
+.bk-score.mid{background:rgba(245,158,11,.2);border-color:rgba(245,158,11,.55)}
+.bk-score.low{background:rgba(239,68,68,.15);border-color:rgba(239,68,68,.5)}
+.bk-bar{height:6px;border-radius:99px;background:rgba(128,128,128,.25);margin:10px 0 2px;overflow:hidden}
+.bk-bar>div{height:100%;background:rgba(16,185,129,.85)}
+.bk-bar.mid>div{background:rgba(245,158,11,.9)}.bk-bar.low>div{background:rgba(239,68,68,.85)}
+.bk-banner{border-radius:12px;padding:12px 16px;margin-bottom:12px;font-size:16px;font-weight:600;
+ background:rgba(16,185,129,.15);border:1px solid rgba(16,185,129,.5)}
+.bk-banner.mid{background:rgba(245,158,11,.15);border-color:rgba(245,158,11,.55)}
+.bk-banner.low{background:rgba(239,68,68,.12);border-color:rgba(239,68,68,.5)}
+.bk-foot{font-size:12px;opacity:.6;margin-top:6px}
+.bk-empty{border:2px dashed rgba(128,128,128,.4);border-radius:16px;padding:44px 24px;text-align:center;opacity:.7}
+.bk-warn{border:1px solid rgba(245,158,11,.55);background:rgba(245,158,11,.1);border-radius:12px;padding:10px 16px;margin-bottom:10px;font-size:14px}
+</style>
+"""
+HEADER = CSS + """
+<div style="text-align:center;margin:8px 0 14px">
+ <div style="font-size:30px;font-weight:800">📚 Nhận diện sách từ ảnh bìa</div>
+ <div style="opacity:.7">Ảnh bìa → OCR Tesseract → từ khóa underthesea → tìm trong cơ sở dữ liệu sách</div>
+</div>""" + "".join(f'<div class="bk-warn">⚠️ {esc(w)}</div>' for w in ENV_WARNINGS)
+EMPTY = '<div class="bk-empty">📷<br>Tải ảnh bìa sách lên, rồi bấm <b>Quét bìa sách</b>.</div>'
+LOADING = '<div class="bk-empty">⏳ Đang đọc chữ trên bìa và tìm sách…</div>'
+
+
+def chips(items, cls=""):
+    if not items:
+        return '<span style="opacity:.6">(không có)</span>'
+    return "".join(f'<span class="bk-chip {cls}">{esc(str(i))}</span>' for i in items)
+
+
+def banner(text, cls=""):
+    return f'<div class="bk-banner {cls}">{text}</div>'
+
+
+def level(score):
+    return "" if score >= 90 else "mid" if score >= 75 else "low"
+
+
+def book_card(item, top=False):
+    b, score = item["book"], item["score"]
+    lv = level(score)
+    meta = " · ".join(esc(str(b[k])) for k in ("category", "publisher", "year") if b.get(k))
+    sub = f'<div class="bk-sub">{esc(b["subtitle"])}</div>' if b.get("subtitle") else ""
+    isbn = f' · ISBN {esc(str(b["isbn"]))}' if b.get("isbn") else ""
+    desc = f'<div class="bk-meta">{esc(b["description"])}</div>' if b.get("description") else ""
+    matched = item.get("matched_keywords") or []
+    return f"""<div class="bk-card {'top' if top else ''}">
+ <span class="bk-score {lv}">{score:.0f}% khớp</span>
+ <div class="bk-title">{esc(b.get("title", ""))}</div>{sub}
+ <div class="bk-bar {lv}"><div style="width:{min(score, 100):.0f}%"></div></div>
+ <div class="bk-meta">👤 {esc(b.get("author", "(không rõ)"))}</div>
+ <div class="bk-meta">{meta}{isbn}</div>{desc}
+ <div class="bk-label">Từ khóa khớp</div>{chips(matched, "g")}
+</div>"""
+
+
+def scan(img, fast, min_score=70):
+    if img is None:
+        return EMPTY, ""
+    try:
+        r = recognize(img, fast, min_score)
+    except Exception as e:
+        traceback.print_exc()
+        if "TesseractNotFound" in type(e).__name__:
+            return banner("⚠️ Chưa cài Tesseract. Chạy: !apt-get -qq install -y tesseract-ocr tesseract-ocr-vie", "low"), ""
+        return banner(f"⚠️ Có lỗi khi xử lý ảnh: {esc(str(e))}", "low"), ""
+    if r is None:
+        return banner("⚠️ Không đọc được chữ nào trên ảnh. Thử ảnh rõ nét, đủ sáng hơn.", "low"), ""
+    res = r["results"]
+    if res:
+        b, sc = res[0]["book"], res[0]["score"]
+        if sc >= 90:
+            head = banner(f'✅ Nhận diện: <b>{esc(b["title"])}</b> — {esc(b.get("author", ""))}')
+        else:
+            head = banner(f'🤔 Có thể là: <b>{esc(b["title"])}</b> — {esc(b.get("author", ""))} (chưa chắc chắn)', "mid")
+        cards = "".join(book_card(x, top=(i == 0)) for i, x in enumerate(res))
+    else:
+        head = banner(f"❓ Không có sách nào khớp từ {min_score}% trở lên. Sách này có thể chưa có trong cơ sở dữ liệu "
+                      "(books.json), hoặc OCR đọc sai chữ. Xem văn bản OCR bên dưới.", "low")
+        cards = ""
+    foot = (f'<div class="bk-foot">⏱ OCR {r["t_ocr"]:.1f}s · tìm sách {r["t_search"]:.1f}s'
+            f' · độ tin cậy OCR {r["conf"]:.0f}% · {len(BOOKS)} sách trong CSDL</div>')
+    out = f'{head}<div class="bk-label">Từ khóa rút ra</div>{chips(r["keywords"][:8])}{cards}{foot}'
+    return out, r["text"]
+
+
+def search(q):
+    if not q or not q.strip():
+        return EMPTY
+    results = bco.search_by_query(q, books=BOOKS, top_k=5)
+    if not results:
+        return banner("❓ Không tìm thấy sách phù hợp.", "low")
+    return "".join(book_card(x, top=(i == 0)) for i, x in enumerate(results))
+
+
+def start(img):  # bấm Quét: khóa nút, hiện trạng thái đang chạy
+    if img is None:
+        return gr.update(), EMPTY, ""
+    return gr.update(value="⏳ Đang quét…", interactive=False), LOADING, ""
+
+
+def finish():
+    return gr.update(value="🔍 Quét bìa sách", interactive=True)
+
+
+def clear():
+    return None, EMPTY, "", gr.update(value="🔍 Quét bìa sách", interactive=True)
+
+
+with gr.Blocks(title="Nhận diện sách từ ảnh bìa") as demo:
+    gr.HTML(HEADER)
+    with gr.Tabs():
+        with gr.Tab("📷 Quét bìa sách"):
+            with gr.Row():
+                with gr.Column(scale=2):
+                    img = gr.Image(type="pil", label="Ảnh bìa sách", height=360)
+                    btn = gr.Button("🔍 Quét bìa sách", variant="primary", size="lg", elem_id="scan-btn")
+                    clr = gr.Button("🗑 Xóa ảnh và kết quả")
+                    with gr.Accordion("Tùy chọn", open=False):
+                        thr = gr.Slider(40, 95, value=70, step=5, label="Ngưỡng % khớp tối thiểu (cao hơn = ít nhận nhầm)")
+                        fast = gr.Checkbox(label="Chế độ nhanh (bỏ OCR thử lại khi ảnh khó, nhanh hơn nhưng kém chính xác)", value=False)
+                with gr.Column(scale=3):
+                    out = gr.HTML(EMPTY)
+                    with gr.Accordion("Xem văn bản OCR", open=False):
+                        ocr_text = gr.Textbox(show_label=False, lines=8)
+            btn.click(start, img, [btn, out, ocr_text], queue=False) \
+               .then(scan, [img, fast, thr], [out, ocr_text]) \
+               .then(finish, None, btn)
+            img.upload(lambda: (EMPTY, ""), None, [out, ocr_text])  # ảnh mới: xóa kết quả cũ, chờ bấm Quét
+            clr.click(clear, None, [img, out, ocr_text, btn])
+        with gr.Tab("🔎 Tìm theo tên"):
+            q = gr.Textbox(label="Tên sách hoặc tác giả", placeholder="vd: mắt biếc, nguyễn nhật ánh")
+            qbtn = gr.Button("Tìm", variant="primary")
+            qout = gr.HTML(EMPTY)
+            qbtn.click(search, q, qout)
+            q.submit(search, q, qout)
+
+if __name__ == "__main__":
+    port = int(os.environ.get("PORT", 7860))
+    demo.queue().launch(server_name="0.0.0.0", server_port=port)
