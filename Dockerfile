@@ -20,5 +20,5 @@ COPY . .
 RUN python -c "import book_cover_ocr as bco; bco.extract_keywords('khởi động', k=1)" || true
 
 EXPOSE 7860
-
+COPY books.json book_lookup.py ./
 CMD ["python", "app.py"]
