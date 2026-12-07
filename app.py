@@ -20,9 +20,55 @@ try:
 except ImportError:
     import book_cover_ocr_kiet as bco
 
+try:
+    from book_lookup import build_query, search_online_books
+except ImportError:
+    search_online_books = None
+
 BOOKS_FILE = os.environ.get("BOOKS_JSON", "books.json")
-BOOKS = bco.load_books(BOOKS_FILE) if os.path.exists(BOOKS_FILE) else bco.load_books()
+
+
+def load_all_books():
+    """Gộp 12 sách mẫu + books.json, bỏ sách trùng tên."""
+    books = bco.load_books()
+    if os.path.exists(BOOKS_FILE):
+        seen = {bco.normalize(b.get("title", "")) for b in books}
+        for b in bco.load_books(BOOKS_FILE):
+            key = bco.normalize(b.get("title", ""))
+            if key and key not in seen:
+                books.append(b)
+                seen.add(key)
+    return books
+
+
+BOOKS = load_all_books()
 esc = html.escape
+
+
+def online_fallback(text, min_score=60, from_ocr=True):
+    """Tra online, đổi kết quả về cùng dạng với kết quả tìm trong books.json."""
+    if search_online_books is None:
+        return []
+    query = build_query(text) if from_ocr else text.strip()
+    try:
+        found = search_online_books(query, max_results=3, min_score=min_score)
+    except Exception:
+        traceback.print_exc()
+        return []
+    items = []
+    for b in found:
+        items.append({
+            "book": {
+                "title": b["title"], "subtitle": "",
+                "author": b.get("author") or "(không rõ)",
+                "category": "", "publisher": b.get("publisher", ""),
+                "year": b.get("year", ""), "isbn": b.get("isbn", ""),
+                "description": f"Kết quả tra cứu online ({b['source']}), có thể chưa chính xác.",
+            },
+            "score": min(b["score"], 89.0),  # tối đa 89% để app hiện "có thể là", không khẳng định
+            "matched_keywords": [],
+        })
+    return items
 
 # ---------------- Kiểm tra môi trường ----------------
 def check_env():
