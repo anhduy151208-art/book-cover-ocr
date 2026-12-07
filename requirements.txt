@@ -3,5 +3,6 @@ pytesseract
 opencv-python-headless
 numpy
 underthesea
+requests
 rapidfuzz
 pillow
