@@ -96,9 +96,15 @@ def title_score(book_title, text):
     return 90 * sum(w in have for w in words) / len(words)
 
 
+def cover_text(text):
+    """Bỏ dòng giới thiệu kiểu 'Tác giả Đắc Nhân Tâm' để không nhận nhầm sách khác."""
+    return "\n".join(l for l in text.splitlines() if "tac gia" not in plain(l))
+
+
 def match_local(text):
+    text = cover_text(text)
     scored = [(title_score(b["title"], text), b) for b in BOOKS]
-    return sorted([x for x in scored if x[0] >= 60], key=lambda x: -x[0])[:3]
+    return sorted([x for x in scored if x[0] >= 60], key=lambda x: (-x[0], -len(x[1]["title"])))[:3]
 
 
 def search_online(query):
@@ -129,80 +135,97 @@ def search_online(query):
 
 
 # ---------- Hiển thị ----------
-def enrich(book):
-    """Lấy ảnh bìa và link Google Books cho sách trong dữ liệu."""
-    for g in search_online(f'{book["title"]} {book.get("author", "")}'):
-        if g.get("link") and fuzz.ratio(plain(book["title"]), plain(g["title"])) >= 80:
-            return {**book, "link": g["link"], "image": g.get("image", "")}
-    return book
-
-
-def show(heading, items=()):
+def show(heading, items=(), tone="info"):
     e = lambda s: html.escape(str(s or ""))
     cards = ""
     for b in items:
         link = b.get("link") or "https://www.google.com/search?tbm=bks&q=" + quote_plus(
             f'{b.get("title", "")} {b.get("author", "")}')
-        pic = f'<img src="{e(b["image"])}" style="width:90px;border-radius:6px">' if b.get("image") else ""
-        cards += (f'<div style="display:flex;gap:14px;border:1px solid #8886;border-radius:12px;padding:14px;margin-top:10px">'
-                  f'{pic}<div><b style="font-size:20px">{e(b.get("title"))}</b><br>👤 {e(b.get("author") or "(không rõ)")}'
-                  f'<br><small>{e(b.get("category"))}</small><br>'
-                  f'<a href="{e(link)}" target="_blank" rel="noopener">📖 Xem trên Google Books</a></div></div>')
-    return f"<h3>{e(heading)}</h3>{cards}"
+        pic = (f'<img src="{e(b["image"])}" alt="">' if b.get("image") else '<div class="noimg">📕</div>')
+        match = f'<span class="pct">{b["match"]:.0f}% khớp</span>' if b.get("match") else ""
+        cards += (f'<div class="card">{pic}<div><div class="ttl">{e(b.get("title"))}</div>'
+                  f'<div>👤 {e(b.get("author") or "(không rõ)")}</div><div class="meta">{e(b.get("category"))}</div>'
+                  f'{match}<a href="{e(link)}" target="_blank" rel="noopener">Xem trên Google Books →</a></div></div>')
+    return f'<div class="banner {tone}">{e(heading)}</div>{cards}'
 
 
 def scan(img):
     if img is None:
         return show("Hãy tải ảnh bìa sách lên."), ""
     img = ImageOps.exif_transpose(img)
-    text, found = "", []
-    try:
-        for text in read_tesseract(img):
-            found = match_local(text)
-            if found and found[0][0] >= 85:
-                break
-    except Exception:
-        traceback.print_exc()
-    note = f"Từ khóa: {', '.join(keywords(text))}\n\n{text}"
-    if found and found[0][0] >= 85:
-        return show("✅ Tìm thấy trong dữ liệu", [enrich(found[0][1])]), note
-
     title, author = read_gemini(img)
+    text = ""
+    if not title:
+        try:
+            for text in read_tesseract(img):
+                found = match_local(text)
+                if found and found[0][0] >= 85:
+                    break
+        except Exception:
+            traceback.print_exc()
+    clean = cover_text(text)
+    local = match_local(text)
     if title:
-        note = f"AI đọc: {title} - {author}\n\n{note}"
-        same = [b for b in BOOKS if fuzz.ratio(plain(title), plain(b["title"].split(':')[0])) >= 85]
-        if same:
-            return show("✅ Tìm thấy trong dữ liệu", [enrich(same[0])]), note
-        online = [b for b in search_online(f"{title} {author}")
-                  if fuzz.ratio(plain(title), plain(b["title"])) >= 80]
-        if online:
-            return show("🌐 Tìm thấy online", online[:3]), note
-        return show("🤖 AI đọc từ bìa (chưa xác minh)", [{"title": title, "author": author}]), note
+        query = f"{title} {author}"
+        score = lambda b: fuzz.token_sort_ratio(plain(title), plain(b["title"]))
+        local = [(score(b), b) for b in BOOKS if score(b) >= 80]
+    else:
+        query = local[0][1]["title"] if local else " ".join(sorted(clean.splitlines(), key=len, reverse=True)[:2])[:100]
+        score = lambda b: title_score(b["title"], clean)
 
-    if found:
-        return show("🤔 Có thể là", [b for _, b in found]), note
-    query = " ".join(sorted(text.splitlines(), key=len, reverse=True)[:2])[:100]
-    online = [b for b in search_online(query) if title_score(b["title"], text) >= 60] if query else []
-    if online:
-        return show("🌐 Có thể là (tra online)", online[:3]), note
-    return show("❓ Chưa nhận ra. Chụp thẳng, rõ, đủ sáng hoặc tìm theo tên."), note
+    # Tra Google Books rồi đối chiếu tên sách với chữ trên bìa
+    results = {}
+    for b in (search_online(query) if query.strip() else []):
+        if score(b) >= 60:
+            results.setdefault(plain(b["title"]), {**b, "match": score(b)})
+    for sc, b in local:
+        key = plain(b["title"])
+        online = results.get(key, {})
+        results[key] = {**online, **b, "match": max(sc, online.get("match", 0))}
+    ranked = sorted(results.values(), key=lambda b: (-b["match"], -len(b["title"])))[:3]
+
+    note = f"AI đọc: {title} - {author}" if title else f"Từ khóa: {', '.join(keywords(text))}\n\n{text}"
+    if ranked and ranked[0]["match"] >= 85:
+        return show("✅ Khớp với tên sách trên bìa", ranked, "good"), note
+    if ranked:
+        return show("🤔 Có thể là một trong các cuốn sau", ranked, "maybe"), note
+    if title:
+        return show("🤖 AI đọc từ bìa, chưa xác minh được", [{"title": title, "author": author}], "maybe"), note
+    return show("❓ Chưa nhận ra. Chụp thẳng, bìa chiếm gần hết khung hình, hoặc tìm theo tên.", tone="bad"), note
 
 
 def search(q):
     q = (q or "").strip()
-    if len(plain(q)) < 2:
-        return show("Hãy nhập tên sách hoặc tác giả.")
     key = plain(q)
-    local = [b for b in BOOKS if key in plain(f'{b["title"]} {b.get("author", "")}')
-             or fuzz.ratio(key, plain(b["title"])) >= 80]
-    if local:
-        return show(f"📚 {len(local)} kết quả trong dữ liệu", local[:20])
-    online = search_online(q)
-    return show("🌐 Kết quả online", online) if online else show("❓ Không tìm thấy.")
+    if len(key) < 2:
+        return show("Hãy nhập tên sách hoặc tác giả.")
+    local = [b for b in BOOKS if key in plain(f'{b["title"]} {b.get("author", "")}')]
+    results = {plain(b["title"]): b for b in search_online(q)}
+    for b in local[:10]:
+        results[plain(b["title"])] = {**results.get(plain(b["title"]), {}), **b}
+    items = sorted(results.values(), key=lambda b: -fuzz.WRatio(key, plain(f'{b["title"]} {b.get("author", "")}')))
+    if not items:
+        return show("❓ Không tìm thấy.", tone="bad")
+    return show(f"📚 {len(items)} kết quả", items, "good")
 
 
-with gr.Blocks(title="Tìm sách") as demo:
-    gr.Markdown(f"# 📚 Tìm sách từ ảnh bìa\n{len(BOOKS)} sách trong dữ liệu · AI: {'bật' if GEMINI_KEY else 'tắt'}")
+CSS = """
+.gradio-container{max-width:1100px!important;margin:auto!important}
+.hero{text-align:center;padding:22px;border-radius:18px;background:linear-gradient(135deg,#4f46e5,#7c3aed)}
+.hero h1,.hero p{color:#fff!important;margin:4px 0}
+.banner{padding:12px 16px;border-radius:12px;font-weight:700;background:rgba(99,102,241,.15)}
+.banner.good{background:rgba(16,185,129,.18)}.banner.maybe{background:rgba(245,158,11,.2)}
+.banner.bad{background:rgba(239,68,68,.15)}
+.card{display:flex;gap:14px;border:1px solid rgba(128,128,128,.35);border-radius:14px;padding:14px;margin-top:10px}
+.card img,.card .noimg{width:80px;height:116px;object-fit:cover;border-radius:8px;flex:none}
+.card .noimg{display:flex;align-items:center;justify-content:center;font-size:34px;background:rgba(128,128,128,.15)}
+.card .ttl{font-size:19px;font-weight:700}.card .meta{opacity:.65;font-size:13px}
+.card .pct{display:inline-block;margin-right:10px;padding:1px 9px;border-radius:99px;background:rgba(16,185,129,.2);font-size:13px}
+"""
+
+with gr.Blocks(title="Tìm sách", css=CSS, theme=gr.themes.Soft(primary_hue="indigo")) as demo:
+    gr.HTML(f'<div class="hero"><h1>📚 Tìm sách từ ảnh bìa</h1><p>Chụp bìa sách, kiểm tra với Google Books</p>'
+            f'<p>{len(BOOKS)} sách trong dữ liệu · AI: {"bật" if GEMINI_KEY else "tắt"}</p></div>')
     with gr.Tab("📷 Quét bìa"):
         with gr.Row():
             with gr.Column():
