@@ -1,5 +1,5 @@
 """Tìm sách từ ảnh bìa: Tesseract + underthesea -> books.json -> AI Gemini (nếu cần) -> tra online."""
-import base64, html, io, json, os, re, sys, traceback, time, unicodedata
+import html, json, os, re, sys, traceback, time, unicodedata
 from urllib.parse import quote_plus
 
 import gradio as gr
@@ -11,10 +11,8 @@ from underthesea import chunk
 
 sys.stdout.reconfigure(line_buffering=True)  # in log ra ngay trên Render
 os.environ["OMP_THREAD_LIMIT"] = "1"  # Tesseract chạy nhanh hơn trên máy ít CPU
-GEMINI_KEY = os.environ.get("GEMINI_API_KEY")
-GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
 BOOKS_KEY = os.environ.get("GOOGLE_BOOKS_API_KEY")
-GEMINI_NOTE = ""  # trạng thái lần gọi Gemini gần nhất, hiện trong ô "Chữ đọc được"
+GEMINI_NOTE = "Gemini đã được tắt; ứng dụng dùng Tesseract OCR và tra cứu sách trực tuyến."
 
 
 def plain(s):
@@ -60,41 +58,10 @@ def keywords(text):
 
 
 def read_gemini(img):
-    """Trả về (tên sách, tác giả); ('', '') nếu không có key hoặc lỗi."""
+    """Tắt gọi Gemini; việc đọc bìa được chuyển sang Tesseract OCR."""
     global GEMINI_NOTE
-    GEMINI_NOTE = ""
-    if not GEMINI_KEY:
-        GEMINI_NOTE = "chưa có GEMINI_API_KEY"
-        return "", ""
-    small = img.convert("RGB")
-    small.thumbnail((1200, 1200))
-    buf = io.BytesIO()
-    small.save(buf, "JPEG", quality=90)
-    prompt = ('Trong ảnh có thể có nhiều sách. Hãy đọc cuốn sách nằm ở giữa hoặc nổi bật nhất. '
-              'Trả về JSON {"title": "...", "author": "..."} đúng chữ in trên bìa (giữ nguyên dấu tiếng Việt). '
-              "Chỉ để chuỗi rỗng khi thật sự không thấy chữ nào trên bìa.")
-    body = {"contents": [{"parts": [
-                {"text": prompt},
-                {"inline_data": {"mime_type": "image/jpeg", "data": base64.b64encode(buf.getvalue()).decode()}}]}],
-            "generationConfig": {"responseMimeType": "application/json"}}
-    try:
-        r = requests.post(f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent",
-                          headers={"x-goog-api-key": GEMINI_KEY}, json=body, timeout=40)
-        if not r.ok:
-            GEMINI_NOTE = f"lỗi {r.status_code} (model: {GEMINI_MODEL}): {r.text[:300]}"
-            print("Gemini", GEMINI_NOTE)
-            return "", ""
-        raw = r.json()["candidates"][0]["content"]["parts"][0]["text"]
-        GEMINI_NOTE = f"trả về {raw[:200]}"
-        print("Gemini", GEMINI_NOTE)
-        data = json.loads(raw)
-        if isinstance(data, list):  # đôi khi model trả về danh sách
-            data = data[0] if data else {}
-        return str(data.get("title") or ""), str(data.get("author") or "")
-    except Exception as e:
-        GEMINI_NOTE = f"lỗi {type(e).__name__}: {e}"
-        print("Gemini", GEMINI_NOTE)
-        return "", ""
+    GEMINI_NOTE = "Gemini đã tắt; đang dùng Tesseract OCR."
+    return "", ""
 
 
 # ---------- Tìm sách ----------
@@ -268,15 +235,14 @@ def scan(img):
         results[key] = {**online, **b, "match": max(sc, online.get("match", 0))}
     ranked = sorted(results.values(), key=lambda b: (-b["match"], -len(b["title"])))[:3]
 
-    note = f"[Gemini] {GEMINI_NOTE}\n\n" + (f"AI đọc: {title} - {author}" if title else f"Từ khóa: {', '.join(keywords(text))}\n\n{text}")
+    note = f"[OCR] {GEMINI_NOTE}\n\n" + (f"AI đọc: {title} - {author}" if title else f"Từ khóa: {', '.join(keywords(text))}\n\n{text}")
     if ranked and ranked[0]["match"] >= 85:
         return show("✅ Khớp với tên sách trên bìa", ranked, "good"), note
     if ranked:
         return show("🤔 Có thể là một trong các cuốn sau", ranked, "maybe"), note
     if title:
         return show("🤖 AI đọc từ bìa, chưa xác minh được", [{"title": title, "author": author}], "maybe"), note
-    tip = ("Chụp thẳng, đủ sáng, hoặc gõ tên sách vào ô bên dưới." if GEMINI_KEY else
-           "AI đang tắt nên chưa đọc được chữ viết tay hay chữ kiểu. Hãy gõ tên sách vào ô bên dưới.")
+    tip = "OCR chưa đọc rõ chữ trên bìa. Hãy chụp thẳng, đủ sáng hoặc gõ tên sách vào ô bên dưới."
     return show(f"❓ Chưa nhận ra. {tip}", tone="bad"), note
 
 
@@ -349,7 +315,7 @@ def hide_clear():
 with gr.Blocks(title="Tìm sách", css=CSS, theme=THEME, head=HEAD) as demo:
     gr.HTML(f'<div class="hero"><h1>📚 Tìm sách từ ảnh bìa</h1><p>Chụp bìa sách để tra cứu trên Google Books</p>'
             f'<span class="pill">{len(BOOKS)} sách có sẵn</span>'
-            f'<span class="pill">AI đọc bìa: {"bật" if GEMINI_KEY else "tắt"}</span></div>')
+            f'<span class="pill">Đọc bìa: Tesseract OCR</span></div>')
     with gr.Tab("📷 Quét bìa"):
         with gr.Row(equal_height=False):
             with gr.Column(scale=2):
