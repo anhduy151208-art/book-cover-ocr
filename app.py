@@ -65,8 +65,9 @@ def read_gemini(img):
     small.thumbnail((1200, 1200))
     buf = io.BytesIO()
     small.save(buf, "JPEG", quality=90)
-    prompt = ('Đọc bìa sách trong ảnh. Trả về JSON {"title": "...", "author": "..."} đúng chữ in trên bìa. '
-              "Không đọc được thì để chuỗi rỗng, không đoán.")
+    prompt = ('Trong ảnh có thể có nhiều sách. Hãy đọc cuốn sách nằm ở giữa hoặc nổi bật nhất. '
+              'Trả về JSON {"title": "...", "author": "..."} đúng chữ in trên bìa (giữ nguyên dấu tiếng Việt). '
+              "Chỉ để chuỗi rỗng khi thật sự không thấy chữ nào trên bìa.")
     body = {"contents": [{"parts": [
                 {"text": prompt},
                 {"inline_data": {"mime_type": "image/jpeg", "data": base64.b64encode(buf.getvalue()).decode()}}]}],
@@ -74,11 +75,17 @@ def read_gemini(img):
     try:
         r = requests.post(f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent",
                           headers={"x-goog-api-key": GEMINI_KEY}, json=body, timeout=40)
-        r.raise_for_status()
-        data = json.loads(r.json()["candidates"][0]["content"]["parts"][0]["text"])
+        if not r.ok:
+            print("Gemini lỗi:", r.status_code, r.text[:300])
+            return "", ""
+        raw = r.json()["candidates"][0]["content"]["parts"][0]["text"]
+        print("Gemini trả về:", raw[:200])
+        data = json.loads(raw)
+        if isinstance(data, list):  # đôi khi model trả về danh sách
+            data = data[0] if data else {}
         return str(data.get("title") or ""), str(data.get("author") or "")
     except Exception as e:
-        print("Gemini lỗi:", e)
+        print("Gemini lỗi:", type(e).__name__, e)
         return "", ""
 
 
