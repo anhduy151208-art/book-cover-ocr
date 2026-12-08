@@ -191,7 +191,9 @@ def scan(img):
         return show("🤔 Có thể là một trong các cuốn sau", ranked, "maybe"), note
     if title:
         return show("🤖 AI đọc từ bìa, chưa xác minh được", [{"title": title, "author": author}], "maybe"), note
-    return show("❓ Chưa nhận ra. Chụp thẳng, bìa chiếm gần hết khung hình, hoặc tìm theo tên.", tone="bad"), note
+    tip = ("Chụp thẳng, đủ sáng, hoặc gõ tên sách vào ô bên dưới." if GEMINI_KEY else
+           "AI đang tắt nên chưa đọc được chữ viết tay hay chữ kiểu. Hãy gõ tên sách vào ô bên dưới.")
+    return show(f"❓ Chưa nhận ra. {tip}", tone="bad"), note
 
 
 def search(q):
@@ -210,38 +212,49 @@ def search(q):
 
 
 CSS = """
-.gradio-container{max-width:1100px!important;margin:auto!important}
-.hero{text-align:center;padding:22px;border-radius:18px;background:linear-gradient(135deg,#4f46e5,#7c3aed)}
-.hero h1,.hero p{color:#fff!important;margin:4px 0}
-.banner{padding:12px 16px;border-radius:12px;font-weight:700;background:rgba(99,102,241,.15)}
-.banner.good{background:rgba(16,185,129,.18)}.banner.maybe{background:rgba(245,158,11,.2)}
-.banner.bad{background:rgba(239,68,68,.15)}
-.card{display:flex;gap:14px;border:1px solid rgba(128,128,128,.35);border-radius:14px;padding:14px;margin-top:10px}
-.card img,.card .noimg{width:80px;height:116px;object-fit:cover;border-radius:8px;flex:none}
-.card .noimg{display:flex;align-items:center;justify-content:center;font-size:34px;background:rgba(128,128,128,.15)}
-.card .ttl{font-size:19px;font-weight:700}.card .meta{opacity:.65;font-size:13px}
-.card .pct{display:inline-block;margin-right:10px;padding:1px 9px;border-radius:99px;background:rgba(16,185,129,.2);font-size:13px}
+footer{display:none!important}
+.gradio-container{max-width:1040px!important;margin:auto!important}
+.hero{text-align:center;padding:32px 16px 8px}
+.hero h1{font-size:36px;font-weight:800;margin:0}
+.hero p{opacity:.65;margin:6px 0}
+.pill{display:inline-block;padding:3px 12px;border-radius:99px;font-size:13px;background:rgba(13,148,136,.14);margin:0 4px}
+.banner{padding:12px 16px;border-radius:12px;font-weight:600;background:rgba(13,148,136,.12);border-left:5px solid #0d9488}
+.banner.maybe{background:rgba(245,158,11,.14);border-color:#f59e0b}
+.banner.bad{background:rgba(239,68,68,.10);border-color:#ef4444}
+.card{display:flex;gap:16px;border-radius:16px;padding:16px;margin-top:12px;border:1px solid rgba(128,128,128,.22);box-shadow:0 4px 16px rgba(0,0,0,.07)}
+.card img,.card .noimg{width:84px;height:122px;object-fit:cover;border-radius:8px;flex:none}
+.card .noimg{display:flex;align-items:center;justify-content:center;font-size:34px;background:rgba(128,128,128,.12)}
+.card .ttl{font-size:19px;font-weight:700}.card .meta{opacity:.6;font-size:13px}
+.card a{display:inline-block;margin-top:8px;font-weight:600}
+.card .pct{display:inline-block;margin-right:10px;padding:1px 9px;border-radius:99px;background:rgba(13,148,136,.16);font-size:13px}
 """
+THEME = gr.themes.Soft(primary_hue="teal", neutral_hue="slate", radius_size="lg",
+                       font=[gr.themes.GoogleFont("Be Vietnam Pro"), "sans-serif"])
+EMPTY = '<div class="banner">📷 Tải ảnh bìa lên rồi bấm “Quét bìa sách”.</div>'
 
-with gr.Blocks(title="Tìm sách", css=CSS, theme=gr.themes.Soft(primary_hue="indigo")) as demo:
-    gr.HTML(f'<div class="hero"><h1>📚 Tìm sách từ ảnh bìa</h1><p>Chụp bìa sách, kiểm tra với Google Books</p>'
-            f'<p>{len(BOOKS)} sách trong dữ liệu · AI: {"bật" if GEMINI_KEY else "tắt"}</p></div>')
+with gr.Blocks(title="Tìm sách", css=CSS, theme=THEME) as demo:
+    gr.HTML(f'<div class="hero"><h1>📚 Tìm sách từ ảnh bìa</h1><p>Chụp bìa sách để tra cứu trên Google Books</p>'
+            f'<span class="pill">{len(BOOKS)} sách có sẵn</span>'
+            f'<span class="pill">AI đọc bìa: {"bật" if GEMINI_KEY else "tắt"}</span></div>')
     with gr.Tab("📷 Quét bìa"):
-        with gr.Row():
-            with gr.Column():
-                image = gr.Image(type="pil", label="Ảnh bìa sách", height=360)
-                button = gr.Button("🔍 Quét bìa sách", variant="primary")
-            with gr.Column():
-                result = gr.HTML()
+        with gr.Row(equal_height=False):
+            with gr.Column(scale=2):
+                image = gr.Image(type="pil", label="Ảnh bìa sách", height=400)
+                button = gr.Button("🔍 Quét bìa sách", variant="primary", size="lg")
+            with gr.Column(scale=3):
+                result = gr.HTML(EMPTY)
+                manual = gr.Textbox(label="Không đúng? Gõ tên sách rồi nhấn Enter", placeholder="vd: Cùng cha mẹ già đi")
                 with gr.Accordion("Chữ đọc được", open=False):
-                    raw = gr.Textbox(show_label=False, lines=8)
+                    raw = gr.Textbox(show_label=False, lines=6)
         button.click(scan, image, [result, raw])
-        image.change(lambda: ("", ""), None, [result, raw])
+        manual.submit(search, manual, result)
+        image.change(lambda: (EMPTY, "", ""), None, [result, raw, manual])
     with gr.Tab("🔎 Tìm theo tên"):
-        query = gr.Textbox(label="Tên sách hoặc tác giả")
+        query = gr.Textbox(label="Tên sách hoặc tác giả", placeholder="vd: Số đỏ")
+        search_button = gr.Button("Tìm", variant="primary")
         found_box = gr.HTML()
         query.submit(search, query, found_box)
-        gr.Button("Tìm", variant="primary").click(search, query, found_box)
+        search_button.click(search, query, found_box)
 
 if __name__ == "__main__":
     demo.queue().launch(server_name="0.0.0.0", server_port=int(os.environ.get("PORT", 7860)))
