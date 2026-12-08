@@ -1,13 +1,14 @@
 """Tìm sách từ ảnh bìa: Tesseract + underthesea -> books.json -> AI Gemini (nếu cần) -> tra online."""
 import html, json, os, re, sys, traceback, time, unicodedata
 from urllib.parse import quote_plus
+from functools import lru_cache
+from concurrent.futures import ThreadPoolExecutor
 
 import gradio as gr
 import pytesseract
 import requests
-from PIL import Image, ImageOps, ImageFilter, ImageEnhance
+from PIL import Image, ImageOps
 from rapidfuzz import fuzz
-from underthesea import chunk
 
 sys.stdout.reconfigure(line_buffering=True)  # in log ra ngay trên Render
 os.environ["OMP_THREAD_LIMIT"] = "1"  # Tesseract chạy nhanh hơn trên máy ít CPU
@@ -23,85 +24,87 @@ def plain(s):
 
 
 def load_books():
-    with open("books.json", encoding="utf-8") as f:
-        books = json.load(f)
-    try:  # 12 sách mẫu trong file cũ của nhóm (nếu còn)
-        import book_cover_ocr
-        books += book_cover_ocr.load_books()
-    except Exception as e:
-        print("Không nạp được sách mẫu:", e)
-    return list({plain(b["title"]): b for b in books}.values())
+    """Chỉ đọc dữ liệu cục bộ; không import lại module app gây tải chậm/đệ quy."""
+    try:
+        with open("books.json", encoding="utf-8") as f:
+            books = json.load(f)
+        if not isinstance(books, list):
+            print("books.json không có dạng danh sách.")
+            return []
+    except FileNotFoundError:
+        print("Không tìm thấy books.json; tiếp tục chạy với danh sách rỗng.")
+        return []
+    except Exception as exc:
+        print("Không đọc được books.json:", str(exc)[:200])
+        return []
 
+    unique = {}
+    for book in books:
+        if isinstance(book, dict) and book.get("title"):
+            unique[plain(book["title"])] = book
+    return list(unique.values())
 
 BOOKS = load_books()
 
 
 # ---------- Đọc bìa ----------
 def read_tesseract(img):
-    """OCR nhiều cách xử lý ảnh và nhiều chế độ bố cục để tăng khả năng đọc bìa."""
-    # Chuẩn hóa ảnh và phóng to: chữ nhỏ trên bìa thường khó nhận diện.
-    original = ImageOps.exif_transpose(img).convert("RGB")
-    gray = ImageOps.grayscale(original)
-    target_width = 1800
-    if gray.width < target_width:
-        new_height = max(1, int(gray.height * target_width / gray.width))
-        gray = gray.resize((target_width, new_height), Image.Resampling.LANCZOS)
+    """OCR gọn: một lượt chính, tối đa một lượt dự phòng khi chữ quá ít."""
+    if img is None:
+        return
 
-    gray = ImageOps.autocontrast(gray, cutoff=1)
-    gray = ImageEnhance.Contrast(gray).enhance(1.35)
-    sharp = gray.filter(ImageFilter.UnsharpMask(radius=2, percent=160, threshold=3))
+    im = ImageOps.exif_transpose(img).convert("RGB")
+    im.thumbnail((1400, 1400), Image.Resampling.LANCZOS)
 
-    # Tạo các phiên bản ảnh: xám rõ nét, làm nét, nhị phân ở hai ngưỡng.
-    variants = [gray, sharp]
-    for threshold in (145, 180):
-        bw = sharp.point(lambda px, t=threshold: 255 if px > t else 0)
-        variants.append(bw)
+    # Chỉ phóng to ảnh nhỏ vừa phải; tránh ảnh 1800px quá nặng trên Render.
+    if im.width < 900:
+        h = max(1, int(im.height * 900 / max(1, im.width)))
+        im = im.resize((900, h), Image.Resampling.BILINEAR)
 
-    # PSM 6: một khối chữ; 11/12: chữ rải rác; 3: tự phân tích bố cục.
-    psms = (6, 11, 12, 3)
-    languages = ("vie+eng", "vie", "eng")
-    collected = []
-    seen = set()
+    gray = ImageOps.grayscale(im)
+    gray = ImageOps.autocontrast(gray)
+    config = "--oem 1 --psm 11 -c preserve_interword_spaces=1"
 
-    for im in variants:
-        for psm in psms:
-            text = ""
-            last_error = None
-            for lang in languages:
-                try:
-                    text = pytesseract.image_to_string(
-                        im,
-                        lang=lang,
-                        config=f"--oem 3 --psm {psm} -c preserve_interword_spaces=1",
-                        timeout=12,
-                    )
-                    if text.strip():
-                        break
-                except Exception as exc:
-                    last_error = exc
-            if not text.strip() and last_error:
-                print("Tesseract OCR lỗi:", str(last_error)[:250])
+    text = ""
+    try:
+        text = pytesseract.image_to_string(
+            gray, lang="vie+eng", config=config, timeout=7
+        ).strip()
+    except Exception as exc:
+        print("OCR lượt chính:", str(exc)[:180])
+        # Chỉ fallback sang tiếng Anh khi bộ dữ liệu vie+eng không cài.
+        try:
+            text = pytesseract.image_to_string(
+                gray, lang="eng", config=config, timeout=5
+            ).strip()
+        except Exception as fallback_exc:
+            print("OCR fallback:", str(fallback_exc)[:180])
 
-            for line in text.splitlines():
-                line = re.sub(r"\s+", " ", line).strip()
-                key = plain(line)
-                if len(key) >= 3 and key not in seen:
-                    seen.add(key)
-                    collected.append(line)
+    if len(plain(text)) < 8:
+        try:
+            # Một lượt thứ hai chỉ chạy khi kết quả đầu tiên gần như trống.
+            retry = pytesseract.image_to_string(
+                gray, lang="vie+eng",
+                config="--oem 1 --psm 6", timeout=5
+            ).strip()
+            if len(plain(retry)) > len(plain(text)):
+                text = retry
+        except Exception as exc:
+            print("OCR lượt dự phòng:", str(exc)[:180])
 
-            # Trả kết quả sau từng lượt để scan() có thể kiểm tra tên sách sớm.
-            if collected:
-                yield "\n".join(collected)
+    if text:
+        yield text
 
 
 def keywords(text):
-    try:
-        found = [w for w, _, tag in chunk(text.replace("\n", " . ")) if tag == "B-NP" and len(w) > 3]
-    except Exception:
-        traceback.print_exc()
-        found = []
-    return list(dict.fromkeys(found))[:8]
-
+    """Lấy vài dòng có chữ làm từ khóa, không nạp mô hình NLP nặng."""
+    lines = []
+    for line in (text or "").splitlines():
+        line = re.sub(r"[^0-9A-Za-zÀ-ỹĐđ ]+", " ", line)
+        line = re.sub(r"\\s+", " ", line).strip()
+        if len(plain(line)) >= 4 and line not in lines:
+            lines.append(line)
+    return lines[:8]
 
 def read_gemini(img):
     """Tắt gọi Gemini; việc đọc bìa được chuyển sang Tesseract OCR."""
@@ -161,114 +164,115 @@ def local_search(q, limit=12):
 
 # ---------- Tra cứu online ----------
 def _google_books(q, lang=None):
-    """Tra Google Books và lấy ảnh bìa từ nhiều trường/nguồn có thể có."""
-    params = {"q": q, "maxResults": 20, "printType": "books"}
+    params = {"q": q, "maxResults": 12, "printType": "books"}
     if lang:
         params["langRestrict"] = lang
     if BOOKS_KEY:
         params["key"] = BOOKS_KEY
-    r = requests.get(
-        "https://www.googleapis.com/books/v1/volumes", params=params,
-        timeout=12, headers={"User-Agent": "BookCoverOCR/1.0"}
+
+    response = requests.get(
+        "https://www.googleapis.com/books/v1/volumes",
+        params=params, timeout=(2.5, 5),
+        headers={"User-Agent": "BookCoverOCR/1.0"}
     )
-    r.raise_for_status()
-    out = []
-    for item in r.json().get("items", []):
-        v = item.get("volumeInfo", {})
-        images = v.get("imageLinks", {}) or {}
-        image = (images.get("extraLarge") or images.get("large") or
-                 images.get("medium") or images.get("thumbnail") or
-                 images.get("smallThumbnail") or "")
-        image = image.replace("http://", "https://") if image else ""
-        identifiers = v.get("industryIdentifiers", []) or []
-        isbn = next((x.get("identifier") for x in identifiers
+    response.raise_for_status()
+
+    books = []
+    for item in response.json().get("items", []):
+        info = item.get("volumeInfo", {}) or {}
+        images = info.get("imageLinks", {}) or {}
+        image = (images.get("thumbnail") or images.get("smallThumbnail")
+                 or images.get("medium") or images.get("large") or "")
+        if image:
+            image = image.replace("http://", "https://")
+        ids = info.get("industryIdentifiers", []) or []
+        isbn = next((x.get("identifier") for x in ids
                      if x.get("type") in ("ISBN_13", "ISBN_10") and x.get("identifier")), "")
         if not image and isbn:
-            image = "https://covers.openlibrary.org/b/isbn/" + quote_plus(isbn) + "-M.jpg"
-        if not image and item.get("id"):
-            image = ("https://books.google.com/books/content?id=" + quote_plus(item["id"])
-                     + "&printsec=frontcover&img=1&zoom=2&source=gbs_api")
-        out.append({
-            "title": v.get("title", ""),
-            "author": ", ".join(v.get("authors", [])),
-            "category": " · ".join(x for x in (v.get("publisher"), str(v.get("publishedDate", ""))[:4]) if x),
-            "link": v.get("infoLink", ""),
-            "image": image
+            image = f"https://covers.openlibrary.org/b/isbn/{quote_plus(isbn)}-M.jpg"
+        books.append({
+            "title": info.get("title", ""),
+            "author": ", ".join(info.get("authors", [])),
+            "category": " · ".join(x for x in (
+                info.get("publisher"), str(info.get("publishedDate", ""))[:4]
+            ) if x),
+            "link": info.get("infoLink", ""),
+            "image": image,
         })
-    return out
+    return books
+
 
 def _open_library(q):
-    r = requests.get("https://openlibrary.org/search.json", timeout=8,
-                     params={"q": q, "limit": 10, "fields": "key,title,author_name,cover_i,first_publish_year"})
-    r.raise_for_status()
-    return [{"title": d.get("title", ""), "author": ", ".join(d.get("author_name", [])[:3]),
-             "category": " · ".join(x for x in ("Open Library", str(d.get("first_publish_year") or "")) if x),
-             "link": "https://openlibrary.org" + d["key"] if d.get("key") else "",
-             "image": f"https://covers.openlibrary.org/b/id/{d['cover_i']}-M.jpg" if d.get("cover_i") else ""}
-            for d in r.json().get("docs", [])]
+    response = requests.get(
+        "https://openlibrary.org/search.json",
+        params={"q": q, "limit": 8,
+                "fields": "key,title,author_name,cover_i,first_publish_year"},
+        timeout=(2.5, 5),
+        headers={"User-Agent": "BookCoverOCR/1.0"}
+    )
+    response.raise_for_status()
+    return [{
+        "title": doc.get("title", ""),
+        "author": ", ".join(doc.get("author_name", [])[:3]),
+        "category": " · ".join(x for x in (
+            "Open Library", str(doc.get("first_publish_year") or "")
+        ) if x),
+        "link": "https://openlibrary.org" + doc["key"] if doc.get("key") else "",
+        "image": f"https://covers.openlibrary.org/b/id/{doc['cover_i']}-M.jpg"
+                 if doc.get("cover_i") else "",
+    } for doc in response.json().get("docs", [])]
+
+
+@lru_cache(maxsize=256)
+def _search_online_cached(query):
+    """Mỗi truy vấn gọi hai nguồn cùng lúc, thay vì hàng loạt request tuần tự."""
+    base = query.strip()
+    if not base:
+        return ()
+
+    google_query = base
+    open_query = base
+    if "tra hoa nu" in plain(base):
+        # Tên nguyên tác giúp tìm đúng các ấn bản không ghi tên tiếng Việt.
+        google_query = '"La Dame aux camélias"'
+        open_query = "La Dame aux camélias Alexandre Dumas fils"
+
+    found = {}
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        jobs = [
+            pool.submit(_google_books, google_query),
+            pool.submit(_open_library, open_query),
+        ]
+        for job in jobs:
+            try:
+                books = job.result()
+            except Exception as exc:
+                print("Lỗi tra cứu sách:", type(exc).__name__, str(exc)[:180])
+                continue
+            for book in books or []:
+                title = (book.get("title") or "").strip()
+                key = plain(title)
+                if not key:
+                    continue
+                previous = found.get(key, {})
+                merged = dict(previous)
+                for field, value in book.items():
+                    if value and (not merged.get(field) or (field == "image" and value)):
+                        merged[field] = value
+                found[key] = merged
+
+    return tuple(
+        sorted(found.values(),
+               key=lambda b: (not bool(b.get("image")), b.get("title", "").lower()))
+    )
 
 
 def search_online(query, title="", author=""):
-    """Tìm nhiều biến thể trên Google Books + Open Library và ưu tiên bản ghi có ảnh."""
+    # Với OCR, ưu tiên tên sách đã nhận diện; nếu không có thì dùng từ khóa.
     base = (title or query or "").strip()
     if not base:
         return []
-    aliases = {
-        "tra hoa nu": [
-            "La Dame aux camélias",
-            "La Dame aux camelias Alexandre Dumas fils",
-            "The Lady of the Camellias Alexandre Dumas",
-            "Camille Alexandre Dumas fils",
-        ],
-    }
-    variants = [
-        f'intitle:"{base}"' + (f' inauthor:"{author}"' if author else ""),
-        f'"{base}"', f"{base} {author}".strip(), base,
-    ]
-    normalized = plain(base)
-    for alias_key, alias_queries in aliases.items():
-        if alias_key in normalized:
-            variants.extend(alias_queries)
-    variants = list(dict.fromkeys(x.strip() for x in variants if x and x.strip()))
-    found = {}
-
-    def add_books(items):
-        for book in items or []:
-            name = (book.get("title") or "").strip()
-            if not name:
-                continue
-            key = plain(name)
-            if not key:
-                continue
-            merged = dict(found.get(key, {}))
-            for field, value in book.items():
-                if value and (not merged.get(field) or field == "image"):
-                    merged[field] = value
-            found[key] = merged
-
-    for lang in ("vi", None):
-        for q in variants:
-            try:
-                add_books(_google_books(q, lang))
-            except Exception as e:
-                response = getattr(e, "response", None)
-                print("Google Books lỗi:", type(e).__name__,
-                      getattr(response, "status_code", ""),
-                      (getattr(response, "text", "") or str(e))[:300])
-    for q in variants:
-        clean_q = q.replace('intitle:"', "").replace('inauthor:"', "").replace('"', "")
-        try:
-            add_books(_open_library(clean_q))
-        except Exception as e:
-            print("Open Library lỗi:", type(e).__name__, str(e)[:300])
-
-    key = plain(base)
-    ranked = sorted(found.values(), key=lambda b: (
-        -max(fuzz.token_set_ratio(key, plain(b.get("title", ""))),
-             fuzz.token_set_ratio(key, plain(b.get("title", "") + " " + b.get("author", ""))) * 0.9),
-        not bool(b.get("image")), b.get("title", "").lower()
-    ))
-    return ranked[:30]
+    return [dict(book) for book in _search_online_cached(base)]
 
 # ---------- Hiển thị ----------
 def show(heading, items=(), tone="info"):
@@ -302,7 +306,7 @@ def scan(img):
         try:
             for text in read_tesseract(img):
                 found = match_local(text)
-                if (found and found[0][0] >= 85) or time.time() - start > 15:
+                if (found and found[0][0] >= 85):
                     break  # đã tìm ra, hoặc quá lâu thì dừng
         except Exception:
             traceback.print_exc()
