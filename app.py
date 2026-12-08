@@ -129,7 +129,7 @@ def really_on_cover(book, text):
     author = " ".join(plain(book.get("author", "")).split())
     title_hit = bool(title) and sum(w in words for w in title) / len(title) >= 0.6
     author_hit = len(author.split()) >= 2 and f" {author} " in f" {' '.join(words)} "
-    return title_hit or author_hit
+    return "title" if title_hit else "author" if author_hit else None
 
 
 def search_pass(text, min_score):
@@ -138,8 +138,16 @@ def search_pass(text, min_score):
     lines = [l for l in text.splitlines() if 2 <= len(l.split()) <= 7]
     kws = clean_keywords(nouns + lines)
     res = bco.search_books(kws, raw_text=text, books=BOOKS, top_k=20, min_score=min_score)
-    res = [r for r in res if really_on_cover(r["book"], text)]
-    return kws, res[:5]
+    kept = []
+    for r in res:
+        hit = really_on_cover(r["book"], text)
+        if hit == "author":  # cùng tác giả chưa chắc cùng cuốn -> hạ điểm để còn tra online
+            note = "Chỉ khớp tên tác giả, có thể là cuốn khác của cùng tác giả."
+            r = {**r, "score": min(r["score"], 70.0), "book": {**r["book"], "description": note}}
+        if hit:
+            kept.append(r)
+    kept.sort(key=lambda r: r["score"], reverse=True)
+    return kws, kept[:5]
 
 
 def merge_lines(a, b):
