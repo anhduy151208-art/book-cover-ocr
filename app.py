@@ -1,21 +1,20 @@
-"""App demo: ảnh bìa sách -> OCR (Tesseract) -> từ khóa (underthesea) -> tìm sách.
+"""App demo: ảnh bìa sách -> OCR (docTR) -> từ khóa (underthesea) -> tìm sách & Google Books.
 Giao diện (Duy) nối với backend book_cover_ocr (Kiệt).
 
 Cài trên Colab:
-  !apt-get -qq install -y tesseract-ocr tesseract-ocr-vie
-  !pip install -q gradio pytesseract opencv-python-headless numpy underthesea rapidfuzz pillow requests
-Chạy:  !python app.py   (để cùng thư mục với book_cover_ocr_kiet.py hoặc book_cover_ocr.py)
+  !pip install -q gradio "python-doctr[torch]" opencv-python-headless numpy underthesea rapidfuzz pillow requests
+Chạy:  !python app.py   (để cùng thư mục với book_cover_ocr.py và book_lookup.py)
 Dữ liệu sách riêng: đặt books.json (danh sách dict giống SAMPLE_BOOKS) cùng thư mục.
 """
 import html
+import importlib.util
 import os
-import shutil
 import time
 import traceback
 
+from urllib.parse import quote_plus
+
 import gradio as gr
-import pytesseract
-from PIL import Image, ImageFilter, ImageOps
 
 try:
     import book_cover_ocr as bco
@@ -23,9 +22,16 @@ except ImportError:
     import book_cover_ocr_kiet as bco
 
 try:
-    from book_lookup import build_query, search_online_books
+    from book_lookup import (
+        build_query,
+        build_query_candidates,
+        google_books_search_url,
+        search_online_books,
+    )
 except ImportError:
     search_online_books = None
+    build_query_candidates = None
+    google_books_search_url = None
 
 BOOKS_FILE = os.environ.get("BOOKS_JSON", "books.json")
 
@@ -47,25 +53,59 @@ BOOKS = load_all_books()
 esc = html.escape
 
 
-def online_fallback(text, min_score=60, from_ocr=True):
-    """Tra online, đổi kết quả về cùng dạng với kết quả tìm trong books.json."""
+def _fallback_google_books_url(title, author=""):
+    if google_books_search_url is not None:
+        return google_books_search_url(title, author)
+    q = " ".join(part.strip() for part in (title, author) if part and part.strip())
+    return f"https://books.google.com/books?q={quote_plus(q)}" if q else "https://books.google.com/"
+
+
+def online_fallback(text, min_score=45, from_ocr=True, keywords=None, ocr_text=""):
+    """Tra Google Books (Open Library dự phòng), giữ link + ảnh bìa để hiển thị kết quả gần nhất."""
     if search_online_books is None:
         return []
-    query = build_query(text) if from_ocr else text.strip()
+    if from_ocr:
+        queries = (
+            build_query_candidates(text, keywords=keywords)
+            if build_query_candidates is not None
+            else [build_query(text)]
+        )
+        query = queries[0] if queries else ""
+        extra_queries = queries[1:]
+    else:
+        query = text.strip()
+        extra_queries = None
+    if not query:
+        return []
     try:
-        found = search_online_books(query, max_results=3, min_score=min_score)
+        found = search_online_books(
+            query,
+            max_results=3,
+            min_score=min(min_score, 45),
+            ocr_text=ocr_text or (text if from_ocr else ""),
+            queries=extra_queries,
+        )
     except Exception:
         traceback.print_exc()
         return []
     items = []
     for b in found:
+        raw_desc = b.get("description") or ""
+        source = b.get("source", "Google Books")
+        desc = f"{raw_desc} (Nguồn: {source})" if raw_desc else f"Kết quả tra cứu gần nhất từ {source}."
         items.append({
             "book": {
-                "title": b["title"], "subtitle": "",
+                "title": b["title"],
+                "subtitle": "",
                 "author": b.get("author") or "(không rõ)",
-                "category": "", "publisher": b.get("publisher", ""),
-                "year": b.get("year", ""), "isbn": b.get("isbn", ""),
-                "description": f"Kết quả tra cứu online ({b['source']}), có thể chưa chính xác.",
+                "category": b.get("category", ""),
+                "publisher": b.get("publisher", ""),
+                "year": b.get("year", ""),
+                "isbn": b.get("isbn", ""),
+                "description": desc,
+                "link": b.get("link") or _fallback_google_books_url(b["title"], b.get("author", "")),
+                "thumbnail": b.get("thumbnail", ""),
+                "source": source,
             },
             "score": min(b["score"], 89.0),  # tối đa 89% để app hiện "có thể là", không khẳng định
             "matched_keywords": [],
@@ -76,16 +116,10 @@ def online_fallback(text, min_score=60, from_ocr=True):
 # ---------------- Kiểm tra môi trường ----------------
 def check_env():
     warns = []
-    if not shutil.which("tesseract"):
-        warns.append("Chưa cài Tesseract. Chạy: !apt-get -qq install -y tesseract-ocr tesseract-ocr-vie")
-    else:
-        try:
-            import pytesseract
-            if "vie" not in pytesseract.get_languages():
-                warns.append("Thiếu gói tiếng Việt (vie) cho Tesseract, chữ có dấu sẽ đọc sai. "
-                             "Chạy: !apt-get -qq install -y tesseract-ocr-vie")
-        except Exception:
-            pass
+    if importlib.util.find_spec("doctr") is None:
+        warns.append('Chưa cài docTR. Chạy: pip install "python-doctr[torch]"')
+    if importlib.util.find_spec("torch") is None:
+        warns.append('Chưa cài PyTorch cho docTR. Chạy: pip install torch torchvision')
     return warns
 
 
@@ -156,29 +190,9 @@ def merge_lines(a, b):
     return "\n".join(a.splitlines() + extra)
 
 
-def ocr_boost(img, lang="vie", min_conf=45):
-    """OCR bổ sung: phóng to, tăng tương phản, đảo màu (chữ sáng nền tối), bỏ từ tin cậy thấp."""
-    g = ImageOps.exif_transpose(img).convert("L")
-    s = 1400 / g.width
-    g = g.resize((1400, max(1, int(g.height * s))), Image.LANCZOS)
-    g = ImageOps.autocontrast(g, cutoff=1).filter(ImageFilter.SHARPEN)
-    lines, confs, seen = [], [], set()
-    for variant, psm in ((g, 3), (g, 11), (ImageOps.invert(g), 11)):
-        d = pytesseract.image_to_data(variant, lang=lang, config=f"--oem 1 --psm {psm}",
-                                      output_type=pytesseract.Output.DICT)
-        rows = {}
-        for i, w in enumerate(d["text"]):
-            w, c = w.strip(), float(d["conf"][i])
-            if c >= min_conf and any(ch.isalnum() for ch in w):
-                key = (d["block_num"][i], d["par_num"][i], d["line_num"][i])
-                rows.setdefault(key, []).append((w, c))
-        for row in rows.values():
-            line = " ".join(w for w, _ in row)
-            if len(line) >= 3 and line.lower() not in seen:
-                seen.add(line.lower())
-                lines.append(line)
-                confs += [c for _, c in row]
-    return {"text": "\n".join(lines), "confidence": sum(confs) / len(confs) if confs else 0.0}
+def ocr_boost(img):
+    """OCR bổ sung bằng docTR với ảnh tăng tương phản (LAB CLAHE) khi lần đọc đầu chưa rõ."""
+    return bco.extract_text_with_confidence(img, smart_retry=True, enhance=True)
 
 
 def recognize(img, fast, min_score):
@@ -190,23 +204,22 @@ def recognize(img, fast, min_score):
         return None
     t1 = time.perf_counter()
     kws, res = search_pass(text, min_score)
-    online_text = text
-    # Chưa chắc chắn -> OCR tăng cường, gộp dòng chữ rồi tìm lại
+    # Chưa chắc chắn -> docTR tăng tương phản, gộp dòng chữ rồi tìm lại
     if not fast and (not res or res[0]["score"] < 90):
         t2 = time.perf_counter()
         r2 = ocr_boost(img)
         t_ocr += time.perf_counter() - t2
         if r2["text"].strip():
-            online_text = r2["text"]  # đã lọc chữ rác, dùng để tra online
-            text, conf = merge_lines(r2["text"], text), r2["confidence"]
+            text = merge_lines(text, r2["text"])
+            conf = max(conf, r2["confidence"])
             kws, res = search_pass(text, min_score)
     if not text.strip():
         return None
     if res:  # giữ kết quả phụ chỉ khi gần với kết quả đầu và có từ khóa khớp thật
         top = res[0]["score"]
         res = [res[0]] + [r for r in res[1:] if r["score"] >= max(min_score, top - 15) and r["matched_keywords"]]
-    if not res or res[0]["score"] < 75:  # không có hoặc kém chắc chắn -> tra online
-        online = online_fallback(online_text, min_score=min_score)
+    if not res or res[0]["score"] < 80:  # không có hoặc chưa chắc chắn -> tra Google Books
+        online = online_fallback(text, min_score=min_score, from_ocr=True, keywords=kws, ocr_text=text)
         seen = {bco.normalize(x["book"]["title"]) for x in res}
         res = res + [x for x in online if bco.normalize(x["book"]["title"]) not in seen]
         res.sort(key=lambda x: x["score"], reverse=True)
@@ -220,6 +233,9 @@ CSS = """
 #scan-btn{font-size:18px!important;font-weight:700!important;padding:14px 0!important}
 .bk-card{border:1px solid rgba(128,128,128,.35);border-radius:16px;padding:16px 20px;margin-bottom:12px;line-height:1.5}
 .bk-card.top{border:2px solid rgba(99,102,241,.7);padding:20px 24px}
+.bk-row{display:flex;gap:16px;align-items:flex-start}
+.bk-thumb{width:84px;min-width:84px;border-radius:8px;border:1px solid rgba(128,128,128,.25);object-fit:cover}
+.bk-main{flex:1;min-width:0}
 .bk-label{font-size:12px;letter-spacing:.08em;text-transform:uppercase;opacity:.65;margin:12px 0 6px}
 .bk-title{font-size:22px;font-weight:700;margin:2px 0}
 .bk-card.top .bk-title{font-size:26px}
@@ -234,6 +250,11 @@ CSS = """
 .bk-bar{height:6px;border-radius:99px;background:rgba(128,128,128,.25);margin:10px 0 2px;overflow:hidden}
 .bk-bar>div{height:100%;background:rgba(16,185,129,.85)}
 .bk-bar.mid>div{background:rgba(245,158,11,.9)}.bk-bar.low>div{background:rgba(239,68,68,.85)}
+.bk-actions{margin-top:12px;display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.bk-link{display:inline-block;padding:6px 14px;border-radius:10px;font-size:13px;font-weight:600;text-decoration:none!important;
+ background:rgba(59,130,246,.16);border:1px solid rgba(59,130,246,.5);color:inherit!important}
+.bk-link:hover{background:rgba(59,130,246,.28)}
+.bk-source{font-size:12px;opacity:.7;padding:4px 10px;border-radius:999px;border:1px solid rgba(128,128,128,.35)}
 .bk-banner{border-radius:12px;padding:12px 16px;margin-bottom:12px;font-size:16px;font-weight:600;
  background:rgba(16,185,129,.15);border:1px solid rgba(16,185,129,.5)}
 .bk-banner.mid{background:rgba(245,158,11,.15);border-color:rgba(245,158,11,.55)}
@@ -246,7 +267,7 @@ CSS = """
 HEADER = CSS + """
 <div style="text-align:center;margin:8px 0 14px">
  <div style="font-size:30px;font-weight:800">📚 Nhận diện sách từ ảnh bìa</div>
- <div style="opacity:.7">Ảnh bìa → OCR Tesseract → từ khóa underthesea → tìm trong cơ sở dữ liệu sách</div>
+ <div style="opacity:.7">Ảnh bìa → OCR docTR → từ khóa underthesea → tìm trong CSDL &amp; Google Books</div>
 </div>""" + "".join(f'<div class="bk-warn">⚠️ {esc(w)}</div>' for w in ENV_WARNINGS)
 EMPTY = '<div class="bk-empty">📷<br>Tải ảnh bìa sách lên, rồi bấm <b>Quét bìa sách</b>.</div>'
 LOADING = '<div class="bk-empty">⏳ Đang đọc chữ trên bìa và tìm sách…</div>'
@@ -266,6 +287,11 @@ def level(score):
     return "" if score >= 90 else "mid" if score >= 75 else "low"
 
 
+def _safe_http_url(url):
+    u = str(url or "").strip()
+    return u if u.startswith(("https://", "http://")) else ""
+
+
 def book_card(item, top=False):
     b, score = item["book"], item["score"]
     lv = level(score)
@@ -274,13 +300,47 @@ def book_card(item, top=False):
     isbn = f' · ISBN {esc(str(b["isbn"]))}' if b.get("isbn") else ""
     desc = f'<div class="bk-meta">{esc(b["description"])}</div>' if b.get("description") else ""
     matched = item.get("matched_keywords") or []
+
+    source = b.get("source") or "CSDL nội bộ"
+    direct_link = _safe_http_url(b.get("link"))
+    gb_search_url = _fallback_google_books_url(b.get("title", ""), b.get("author", ""))
+
+    action_links = []
+    if direct_link and "books.google" in direct_link:
+        action_links.append(
+            f'<a class="bk-link" href="{esc(direct_link, quote=True)}" target="_blank" rel="noopener noreferrer">📖 Xem trên Google Books ↗</a>'
+        )
+    else:
+        action_links.append(
+            f'<a class="bk-link" href="{esc(gb_search_url, quote=True)}" target="_blank" rel="noopener noreferrer">🔎 Xem trên Google Books ↗</a>'
+        )
+        if direct_link:
+            action_links.append(
+                f'<a class="bk-link" href="{esc(direct_link, quote=True)}" target="_blank" rel="noopener noreferrer">📖 Nguồn {esc(source)} ↗</a>'
+            )
+
+    thumb_url = _safe_http_url(b.get("thumbnail"))
+    thumb_html = (
+        f'<img class="bk-thumb" src="{esc(thumb_url, quote=True)}" alt="Ảnh bìa">'
+        if thumb_url else ""
+    )
+
     return f"""<div class="bk-card {'top' if top else ''}">
- <span class="bk-score {lv}">{score:.0f}% khớp</span>
- <div class="bk-title">{esc(b.get("title", ""))}</div>{sub}
- <div class="bk-bar {lv}"><div style="width:{min(score, 100):.0f}%"></div></div>
- <div class="bk-meta">👤 {esc(b.get("author", "(không rõ)"))}</div>
- <div class="bk-meta">{meta}{isbn}</div>{desc}
- <div class="bk-label">Từ khóa khớp</div>{chips(matched, "g")}
+ <div class="bk-row">
+  {thumb_html}
+  <div class="bk-main">
+   <span class="bk-score {lv}">{score:.0f}% khớp</span>
+   <div class="bk-title">{esc(b.get("title", ""))}</div>{sub}
+   <div class="bk-bar {lv}"><div style="width:{min(score, 100):.0f}%"></div></div>
+   <div class="bk-meta">👤 {esc(b.get("author", "(không rõ)"))}</div>
+   <div class="bk-meta">{meta}{isbn}</div>{desc}
+   <div class="bk-actions">
+    {"".join(action_links)}
+    <span class="bk-source">{esc(source)}</span>
+   </div>
+   <div class="bk-label">Từ khóa khớp</div>{chips(matched, "g")}
+  </div>
+ </div>
 </div>"""
 
 
@@ -291,8 +351,6 @@ def scan(img, fast, min_score=70):
         r = recognize(img, fast, min_score)
     except Exception as e:
         traceback.print_exc()
-        if "TesseractNotFound" in type(e).__name__:
-            return banner("⚠️ Chưa cài Tesseract. Chạy: !apt-get -qq install -y tesseract-ocr tesseract-ocr-vie", "low"), ""
         return banner(f"⚠️ Có lỗi khi xử lý ảnh: {esc(str(e))}", "low"), ""
     if r is None:
         return banner("⚠️ Không đọc được chữ nào trên ảnh. Thử ảnh rõ nét, đủ sáng hơn.", "low"), ""
@@ -302,11 +360,11 @@ def scan(img, fast, min_score=70):
         if sc >= 90:
             head = banner(f'✅ Nhận diện: <b>{esc(b["title"])}</b> — {esc(b.get("author", ""))}')
         else:
-            head = banner(f'🤔 Có thể là: <b>{esc(b["title"])}</b> — {esc(b.get("author", ""))} (chưa chắc chắn)', "mid")
+            head = banner(f'🤔 Gợi ý gần nhất: <b>{esc(b["title"])}</b> — {esc(b.get("author", ""))}', "mid")
         cards = "".join(book_card(x, top=(i == 0)) for i, x in enumerate(res))
     else:
-        head = banner(f"❓ Không có sách nào khớp từ {min_score}% trở lên. Sách này có thể chưa có trong cơ sở dữ liệu "
-                      "(books.json), hoặc OCR đọc sai chữ. Xem văn bản OCR bên dưới.", "low")
+        head = banner(f"❓ Không tìm thấy sách phù hợp từ ảnh này (kể cả trên Google Books). "
+                      "Thử chụp rõ nét hơn hoặc xem văn bản OCR bên dưới.", "low")
         cards = ""
     foot = (f'<div class="bk-foot">⏱ OCR {r["t_ocr"]:.1f}s · tìm sách {r["t_search"]:.1f}s'
             f' · độ tin cậy OCR {r["conf"]:.0f}% · {len(BOOKS)} sách trong CSDL</div>')
@@ -318,9 +376,14 @@ def search(q):
     if not q or not q.strip():
         return EMPTY
     results = bco.search_by_query(q, books=BOOKS, top_k=5)
-    if not results or results[0]["score"] < 75:
+    if not results or results[0]["score"] < 80:
         online = online_fallback(q, from_ocr=False)
-        results = sorted(results + online, key=lambda x: x["score"], reverse=True)[:5]
+        seen = {bco.normalize(x["book"]["title"]) for x in results}
+        results = sorted(
+            results + [x for x in online if bco.normalize(x["book"]["title"]) not in seen],
+            key=lambda x: x["score"],
+            reverse=True,
+        )[:5]
     if not results:
         return banner("❓ Không tìm thấy sách phù hợp.", "low")
     return "".join(book_card(x, top=(i == 0)) for i, x in enumerate(results))

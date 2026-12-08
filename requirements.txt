@@ -1,5 +1,5 @@
 gradio>=4.44.0,<6.0.0
-pytesseract
+python-doctr[torch]
 opencv-python-headless
 numpy
 underthesea

@@ -2,13 +2,11 @@
 """
 book_cover_ocr.py
 
-Bản gộp 1 file duy nhất (All-in-One) cho Tuần 1, để gửi cho Duy / ghép thẳng vào App.
-Bao gồm trọn luồng:
-    Ảnh bìa ─▶ Tesseract OCR (tối ưu) ─▶ Keyword Extractor (underthesea) ─▶ Search sách
+Bản gộp 1 file duy nhất (All-in-One), bao gồm trọn luồng:
+    Ảnh bìa ─▶ docTR OCR (PyTorch) ─▶ Keyword Extractor (underthesea) ─▶ Search sách
 
 Cài đặt:
-    pip install pytesseract pillow opencv-python numpy underthesea rapidfuzz
-    Cài thêm Tesseract OCR engine + gói ngôn ngữ tiếng Việt (vie) và tiếng Anh (eng).
+    pip install "python-doctr[torch]" pillow opencv-python-headless numpy underthesea rapidfuzz
 
 Cách dùng:
     1) Import trong Python:
@@ -57,16 +55,9 @@ except ImportError:
 # 1. CẤU HÌNH & DỮ LIỆU SÁCH MẪU
 # ==============================================================================
 
-DEFAULT_LANG = "vie+eng"
-DEFAULT_CONFIG = "--oem 3 --psm 3 --dpi 300"
-SPARSE_CONFIG = "--oem 3 --psm 11 --dpi 300"
+DEFAULT_DET_ARCH = os.environ.get("DOCTR_DET_ARCH", "fast_base")
+DEFAULT_RECO_ARCH = os.environ.get("DOCTR_RECO_ARCH", "crnn_vgg16_bn")
 NOUN_TAGS = ("N", "Np", "Nc", "Ny")
-
-_WINDOWS_TESSERACT_CANDIDATES = (
-    r"C:\Program Files\Tesseract-OCR\tesseract.exe",
-    r"C:\Program Files (x86)\Tesseract-OCR\tesseract.exe",
-    str(Path.home() / "AppData" / "Local" / "Programs" / "Tesseract-OCR" / "tesseract.exe"),
-)
 
 SAMPLE_BOOKS = [
     {
@@ -219,9 +210,13 @@ _OCR_CACHE = OrderedDict()
 _OCR_CACHE_LOCK = threading.Lock()
 _OCR_CACHE_MAXSIZE = 64
 
+_PREDICTOR_CACHE = {}
+_PREDICTOR_LOAD_LOCK = threading.Lock()
+_PREDICTOR_RUN_LOCK = threading.Lock()
+
 
 # ==============================================================================
-# 2. MODULE TESSERACT OCR (CHUẨN HÓA & TỐI ƯU)
+# 2. MODULE DOCTR OCR (PYTORCH - CHUẨN HÓA & TỐI ƯU)
 # ==============================================================================
 
 
@@ -231,36 +226,36 @@ def clear_cache():
         _OCR_CACHE.clear()
 
 
-def _get_pytesseract(tesseract_cmd=None):
-    """Import pytesseract và cấu hình đường dẫn binary + OpenMP tối ưu."""
-    os.environ.setdefault("OMP_THREAD_LIMIT", "1")
-    import pytesseract
+def get_ocr_predictor(det_arch=None, reco_arch=None, assume_straight_pages=True):
+    """Khởi tạo và cache mô hình docTR ocr_predictor (thread-safe)."""
+    det = det_arch or DEFAULT_DET_ARCH
+    reco = reco_arch or DEFAULT_RECO_ARCH
+    key = (det, reco, bool(assume_straight_pages))
+    with _PREDICTOR_LOAD_LOCK:
+        predictor = _PREDICTOR_CACHE.get(key)
+        if predictor is None:
+            os.environ.setdefault("OMP_THREAD_LIMIT", "1")
+            import torch
+            from doctr.models import ocr_predictor
 
-    if tesseract_cmd:
-        cmd_path = Path(tesseract_cmd)
-        if not cmd_path.is_file():
-            raise FileNotFoundError(f"Không tìm thấy tesseract tại: {tesseract_cmd}")
-        pytesseract.pytesseract.tesseract_cmd = str(cmd_path)
-        return pytesseract
-
-    if shutil.which("tesseract"):
-        return pytesseract
-
-    if os.name == "nt":
-        for candidate in _WINDOWS_TESSERACT_CANDIDATES:
-            if Path(candidate).is_file():
-                pytesseract.pytesseract.tesseract_cmd = candidate
-                return pytesseract
-
-    return pytesseract
+            predictor = ocr_predictor(
+                det_arch=det,
+                reco_arch=reco,
+                pretrained=True,
+                assume_straight_pages=assume_straight_pages,
+            )
+            if torch.cuda.is_available():
+                predictor = predictor.cuda()
+            _PREDICTOR_CACHE[key] = predictor
+        return predictor
 
 
 def load_image(image_input):
-    """Đọc ảnh từ đường dẫn, bytes, PIL.Image hoặc numpy.ndarray thành mảng RGB/Grayscale."""
+    """Đọc ảnh từ đường dẫn, bytes, PIL.Image hoặc numpy.ndarray thành mảng RGB uint8."""
     if isinstance(image_input, np.ndarray):
         if image_input.size == 0:
             raise ValueError("Ảnh đầu vào rỗng.")
-        return image_input.copy()
+        return _to_rgb(image_input.copy())
 
     if isinstance(image_input, Image.Image):
         img = ImageOps.exif_transpose(image_input)
@@ -286,6 +281,20 @@ def load_image(image_input):
     )
 
 
+def _to_rgb(image):
+    if image.ndim == 2:
+        return cv2.cvtColor(image, cv2.COLOR_GRAY2RGB)
+    if image.ndim == 3:
+        channels = image.shape[2]
+        if channels == 4:
+            return cv2.cvtColor(image, cv2.COLOR_RGBA2RGB)
+        if channels == 3:
+            return image
+        if channels == 1:
+            return cv2.cvtColor(image[:, :, 0], cv2.COLOR_GRAY2RGB)
+    raise ValueError(f"Số chiều/kênh ảnh không hợp lệ: {image.shape}")
+
+
 def _to_grayscale(image):
     if image.ndim == 2:
         return image
@@ -301,44 +310,50 @@ def _to_grayscale(image):
 
 def preprocess_image(
     image,
-    min_width=1000,
+    min_width=800,
     max_width=1600,
     invert=False,
+    enhance=False,
     binarize=False,
 ):
-    """Tiền xử lý ảnh bìa sách: chuẩn hóa kích thước [1000..1600], lọc nhiễu, CLAHE, làm nét."""
-    gray = _to_grayscale(image)
-    height, width = gray.shape[:2]
+    """Tiền xử lý ảnh RGB cho docTR: chuẩn hóa kích thước, tăng tương phản nhẹ (CLAHE trên kênh L)."""
+    rgb = _to_rgb(image)
+    if rgb.dtype != np.uint8:
+        rgb = np.clip(rgb, 0, 255).astype(np.uint8)
+
+    height, width = rgb.shape[:2]
     if width == 0 or height == 0:
         raise ValueError("Kích thước ảnh đầu vào bằng 0.")
 
     if min_width and width < min_width:
         scale = min(min_width / float(width), 3.0)
         new_size = (int(round(width * scale)), int(round(height * scale)))
-        gray = cv2.resize(gray, new_size, interpolation=cv2.INTER_CUBIC)
+        rgb = cv2.resize(rgb, new_size, interpolation=cv2.INTER_CUBIC)
     elif max_width and width > max_width:
         scale = max_width / float(width)
         new_size = (int(round(width * scale)), int(round(height * scale)))
-        gray = cv2.resize(gray, new_size, interpolation=cv2.INTER_AREA)
+        rgb = cv2.resize(rgb, new_size, interpolation=cv2.INTER_AREA)
 
     if invert:
-        gray = cv2.bitwise_not(gray)
+        rgb = cv2.bitwise_not(rgb)
 
-    gray = cv2.bilateralFilter(gray, d=5, sigmaColor=45, sigmaSpace=45)
-    clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
-    gray = clahe.apply(gray)
-
-    blurred = cv2.GaussianBlur(gray, (0, 0), sigmaX=1.0)
-    gray = cv2.addWeighted(gray, 1.3, blurred, -0.3, 0)
+    if enhance:
+        lab = cv2.cvtColor(rgb, cv2.COLOR_RGB2LAB)
+        l_ch, a_ch, b_ch = cv2.split(lab)
+        clahe = cv2.createCLAHE(clipLimit=2.2, tileGridSize=(8, 8))
+        l_ch = clahe.apply(l_ch)
+        rgb = cv2.cvtColor(cv2.merge((l_ch, a_ch, b_ch)), cv2.COLOR_LAB2RGB)
 
     if binarize:
-        _, gray = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+        gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+        _, binary = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+        rgb = cv2.cvtColor(binary, cv2.COLOR_GRAY2RGB)
 
-    return cv2.copyMakeBorder(gray, 12, 12, 12, 12, cv2.BORDER_REPLICATE)
+    return np.ascontiguousarray(rgb)
 
 
 def clean_ocr_text(text):
-    """Chuẩn hóa text đầu ra của Tesseract: NFC, bỏ \\x0c và dòng rác thuần ký hiệu, giữ ngắt dòng."""
+    """Chuẩn hóa text đầu ra của OCR: NFC, bỏ ký tự rác và dòng thuần ký hiệu, giữ ngắt dòng."""
     if not text:
         return ""
 
@@ -353,37 +368,30 @@ def clean_ocr_text(text):
     return "\n".join(lines)
 
 
-def _run_tesseract_data(pytesseract, image, lang, config, min_conf=25):
-    data = pytesseract.image_to_data(
-        image, lang=lang, config=config, output_type=pytesseract.Output.DICT
-    )
+def _run_doctr(predictor, rgb_image, min_conf=25):
+    with _PREDICTOR_RUN_LOCK:
+        doc_result = predictor([rgb_image])
+    exported = doc_result.export()
 
-    lines = {}
+    lines = []
     confs = []
-    total = len(data.get("text", []))
-    block_nums = data.get("block_num", [0] * total)
-    par_nums = data.get("par_num", [0] * total)
-    line_nums = data.get("line_num", [0] * total)
-    raw_texts = data.get("text", [])
-    raw_confs = data.get("conf", [])
+    for page in exported.get("pages", []):
+        for block in page.get("blocks", []):
+            for line in block.get("lines", []):
+                words = []
+                for w in line.get("words", []):
+                    val = str(w.get("value", "")).strip()
+                    conf = float(w.get("confidence", 0.0)) * 100.0
+                    if not val or conf < min_conf:
+                        continue
+                    if not any(ch.isalnum() for ch in val) and conf < 75:
+                        continue
+                    words.append(val)
+                    confs.append(conf)
+                if words:
+                    lines.append(" ".join(words))
 
-    for i in range(total):
-        word = str(raw_texts[i]).strip()
-        try:
-            conf = float(raw_confs[i])
-        except (TypeError, ValueError):
-            conf = -1.0
-
-        if not word or conf < min_conf:
-            continue
-        if not any(ch.isalnum() for ch in word) and conf < 75:
-            continue
-
-        line_key = (block_nums[i], par_nums[i], line_nums[i])
-        lines.setdefault(line_key, []).append(word)
-        confs.append(conf)
-
-    text = clean_ocr_text("\n".join(" ".join(words) for words in lines.values()))
+    text = clean_ocr_text("\n".join(lines))
     avg_conf = round(sum(confs) / len(confs), 2) if confs else 0.0
     return {"text": text, "confidence": avg_conf}
 
@@ -403,18 +411,15 @@ def _is_dark_cover(image):
 
 
 def _recognize_with_strategy(
-    pytesseract,
+    predictor,
     raw_image,
-    lang=DEFAULT_LANG,
-    config=DEFAULT_CONFIG,
     preprocess=True,
     min_conf=25,
     smart_retry=True,
+    enhance=False,
 ):
-    primary_img = preprocess_image(raw_image) if preprocess else raw_image
-    best_result = _run_tesseract_data(
-        pytesseract, primary_img, lang=lang, config=config, min_conf=min_conf
-    )
+    primary_img = preprocess_image(raw_image, enhance=enhance) if preprocess else _to_rgb(raw_image)
+    best_result = _run_doctr(predictor, primary_img, min_conf=min_conf)
     best_score = _score_candidate(best_result)
 
     if not smart_retry:
@@ -425,17 +430,13 @@ def _recognize_with_strategy(
         return best_result
 
     candidates = []
+    if preprocess and not enhance:
+        candidates.append(preprocess_image(raw_image, enhance=True))
     if preprocess and _is_dark_cover(raw_image):
-        candidates.append((preprocess_image(raw_image, invert=True), config))
-    if config != SPARSE_CONFIG:
-        candidates.append((primary_img, SPARSE_CONFIG))
-    if preprocess:
-        candidates.append((preprocess_image(raw_image, binarize=True), config))
+        candidates.append(preprocess_image(raw_image, invert=True, enhance=True))
 
-    for cand_img, cand_cfg in candidates:
-        res = _run_tesseract_data(
-            pytesseract, cand_img, lang=lang, config=cand_cfg, min_conf=min_conf
-        )
+    for cand_img in candidates:
+        res = _run_doctr(predictor, cand_img, min_conf=min_conf)
         score = _score_candidate(res)
         if score > best_score:
             best_result = res
@@ -444,38 +445,41 @@ def _recognize_with_strategy(
     return best_result
 
 
-def _make_cache_key(image, lang, config, preprocess, min_conf, smart_retry, tesseract_cmd):
+def _make_cache_key(image, det_arch, reco_arch, preprocess, min_conf, smart_retry, enhance):
     contiguous = np.ascontiguousarray(image)
     digest = hashlib.sha256(memoryview(contiguous)).hexdigest()
     return (
         digest,
         contiguous.shape,
         contiguous.dtype.str,
-        lang,
-        config,
+        det_arch,
+        reco_arch,
         preprocess,
         min_conf,
         smart_retry,
-        str(tesseract_cmd) if tesseract_cmd else None,
+        enhance,
     )
 
 
 def extract_text_with_confidence(
     image_input,
-    lang=DEFAULT_LANG,
-    config=DEFAULT_CONFIG,
+    det_arch=None,
+    reco_arch=None,
     preprocess=True,
     min_conf=25,
     smart_retry=True,
     use_cache=True,
-    tesseract_cmd=None,
+    enhance=False,
+    **_ignored,
 ):
-    """Nhận dạng ảnh bìa sách, trả về `{"text": ..., "confidence": ...}`."""
+    """Nhận dạng ảnh bìa sách bằng docTR, trả về `{"text": ..., "confidence": ...}`."""
     image = load_image(image_input)
+    det = det_arch or DEFAULT_DET_ARCH
+    reco = reco_arch or DEFAULT_RECO_ARCH
     cache_key = None
     if use_cache:
         cache_key = _make_cache_key(
-            image, lang, config, preprocess, min_conf, smart_retry, tesseract_cmd
+            image, det, reco, preprocess, min_conf, smart_retry, enhance
         )
         with _OCR_CACHE_LOCK:
             cached = _OCR_CACHE.get(cache_key)
@@ -483,15 +487,14 @@ def extract_text_with_confidence(
                 _OCR_CACHE.move_to_end(cache_key)
                 return dict(cached)
 
-    pytesseract = _get_pytesseract(tesseract_cmd=tesseract_cmd)
+    predictor = get_ocr_predictor(det_arch=det, reco_arch=reco)
     result = _recognize_with_strategy(
-        pytesseract,
+        predictor,
         image,
-        lang=lang,
-        config=config,
         preprocess=preprocess,
         min_conf=min_conf,
         smart_retry=smart_retry,
+        enhance=enhance,
     )
 
     if use_cache and cache_key is not None:
@@ -506,24 +509,26 @@ def extract_text_with_confidence(
 
 def extract_text(
     image_input,
-    lang=DEFAULT_LANG,
-    config=DEFAULT_CONFIG,
+    det_arch=None,
+    reco_arch=None,
     preprocess=True,
     min_conf=25,
     smart_retry=True,
     use_cache=True,
-    tesseract_cmd=None,
+    enhance=False,
+    **extra_kwargs,
 ):
     """Nhận dạng và trả về chuỗi text OCR nhiều dòng từ một ảnh bìa sách."""
     return extract_text_with_confidence(
         image_input=image_input,
-        lang=lang,
-        config=config,
+        det_arch=det_arch,
+        reco_arch=reco_arch,
         preprocess=preprocess,
         min_conf=min_conf,
         smart_retry=smart_retry,
         use_cache=use_cache,
-        tesseract_cmd=tesseract_cmd,
+        enhance=enhance,
+        **extra_kwargs,
     )["text"]
 
 

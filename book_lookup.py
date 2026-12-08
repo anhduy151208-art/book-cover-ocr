@@ -1,15 +1,16 @@
 """
-book_lookup.py - Tra cứu sách online làm fallback khi books.json không có kết quả.
+book_lookup.py - Tra cứu sách online qua Google Books API (và Open Library dự phòng).
 
 Nguồn dữ liệu (miễn phí):
-  1. Google Books API   (ưu tiên, dữ liệu tiếng Việt khá tốt)
-  2. Open Library API   (dự phòng)
+  1. Google Books API   (ưu tiên, có link sách, ảnh bìa, dữ liệu tiếng Việt khá tốt)
+  2. Open Library API   (dự phòng khi Google Books không có hoặc lỗi)
 
 Cách dùng nhanh:
-    from book_lookup import build_query, search_online_books
+    from book_lookup import build_query, build_query_candidates, search_online_books
     query = build_query(ocr_text)
-    results = search_online_books(query)
-    # results = [{"title":..., "author":..., "publisher":..., "year":..., "isbn":..., "source":..., "score":...}]
+    results = search_online_books(query, ocr_text=ocr_text)
+    # results = [{"title":..., "author":..., "publisher":..., "year":...,
+    #             "isbn":..., "link":..., "thumbnail":..., "source":..., "score":...}]
 """
 
 import json
@@ -17,7 +18,8 @@ import os
 import re
 import time
 import unicodedata
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Sequence
+from urllib.parse import quote_plus
 
 import requests
 from rapidfuzz import fuzz
@@ -32,6 +34,15 @@ CACHE_TTL = 60 * 60  # 1 giờ
 GOOGLE_API_KEY = os.environ.get("GOOGLE_BOOKS_API_KEY")
 
 _cache: Dict[str, tuple] = {}
+_google_cooldown_until: float = 0.0
+
+# Từ/cụm hay in trên bìa nhưng không giúp ích khi tìm tên sách trên Google Books
+_COVER_NOISE = {
+    "nha xuat ban", "nxb", "tai ban", "lan thu", "best seller", "bestseller",
+    "first news", "alphabooks", "nha nam", "kim dong", "phuong nam",
+    "ban dich", "dich gia", "tac gia", "tong hop", "new edition",
+    "cuon sach", "thanh cong", "gia bia", "isbn",
+}
 
 
 # --------------------------------------------------------------------------
@@ -50,21 +61,96 @@ def _norm(text: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
-def build_query(ocr_text: str, max_lines: int = 2, max_words: int = 10) -> str:
-    """
-    Chuyển văn bản OCR (thường nhiễu) thành câu truy vấn gọn.
-    Lấy vài dòng dài nhất có nhiều chữ cái, vì tiêu đề thường là dòng nổi bật.
-    """
-    lines = []
-    for line in (ocr_text or "").splitlines():
-        line = re.sub(r"[^\w\s\-:']", " ", line, flags=re.UNICODE)
+def _to_https(url: str) -> str:
+    if not url:
+        return ""
+    if url.startswith("http://"):
+        return "https://" + url[len("http://"):]
+    return url
+
+
+def _is_noise_line(line: str) -> bool:
+    n = _norm(line)
+    if not n or len(n) < 3 or n.isdigit():
+        return True
+    return any(noise in n for noise in _COVER_NOISE) and len(n.split()) <= 5
+
+
+def google_books_search_url(title: str, author: str = "") -> str:
+    """Tạo URL tìm kiếm trên Google Books khi sách chưa có link trực tiếp."""
+    q = " ".join(part.strip() for part in (title, author) if part and part.strip())
+    if not q:
+        return "https://books.google.com/"
+    return f"https://books.google.com/books?q={quote_plus(q)}"
+
+
+def _clean_ocr_lines(ocr_text: str) -> List[str]:
+    lines: List[str] = []
+    seen = set()
+    for raw in (ocr_text or "").splitlines():
+        line = re.sub(r"[^\w\s\-:']", " ", raw, flags=re.UNICODE)
         line = re.sub(r"\s+", " ", line).strip()
         letters = sum(c.isalpha() for c in line)
-        if letters >= 4 and letters / max(len(line), 1) > 0.6:
-            lines.append(line)
+        if letters < 3 or letters / max(len(line), 1) <= 0.55:
+            continue
+        key = _norm(line)
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        lines.append(line)
+    return lines
 
-    lines = sorted(lines, key=len, reverse=True)[:max_lines]
-    words = " ".join(lines).split()[:max_words]
+
+def build_query_candidates(
+    ocr_text: str,
+    keywords: Optional[Sequence[str]] = None,
+    max_queries: int = 3,
+    max_words: int = 10,
+) -> List[str]:
+    """
+    Tạo danh sách câu truy vấn ứng viên từ văn bản OCR + từ khóa,
+    ưu tiên các dòng sạch giống tên sách/tác giả và loại bỏ từ nhiễu trên bìa.
+    """
+    lines = _clean_ocr_lines(ocr_text)
+    useful = [ln for ln in lines if not _is_noise_line(ln)] or lines
+
+    candidates: List[str] = []
+    seen = set()
+
+    def _add(words: List[str]):
+        q = " ".join(words[:max_words]).strip()
+        key = _norm(q)
+        if len(key) >= 3 and key not in seen:
+            seen.add(key)
+            candidates.append(q)
+
+    # 1) Dòng giống tên sách (2-7 từ) + dòng dài tiếp theo
+    title_like = [ln for ln in useful if 2 <= len(ln.split()) <= 7]
+    ranked_lines = title_like + [ln for ln in sorted(useful, key=len, reverse=True) if ln not in title_like]
+    if ranked_lines:
+        _add(" ".join(ranked_lines[:2]).split())
+
+    # 2) Từ khóa sạch (vd từ underthesea) nếu có
+    if keywords:
+        kw_words = " ".join(str(k).strip() for k in keywords[:4] if str(k).strip()).split()
+        _add(kw_words[:7])
+
+    # 3) Truy vấn ngắn gọn hơn từ dòng nổi bật nhất (tránh nhiễu do ghép nhiều dòng)
+    if useful:
+        top_line = max(title_like or useful, key=len)
+        _add(top_line.split()[:6])
+
+    return candidates[:max_queries]
+
+
+def build_query(ocr_text: str, max_lines: int = 2, max_words: int = 10) -> str:
+    """
+    Chuyển văn bản OCR (thường nhiễu) thành câu truy vấn gọn cho Google Books.
+    """
+    lines = _clean_ocr_lines(ocr_text)
+    useful = [ln for ln in lines if not _is_noise_line(ln)] or lines
+    picked = sorted(useful, key=len, reverse=True)[:max_lines]
+    words = " ".join(picked).split()[:max_words]
     return " ".join(words)
 
 
@@ -74,7 +160,7 @@ def build_query(ocr_text: str, max_lines: int = 2, max_words: int = 10) -> str:
 def _search_google_books(query: str, limit: int) -> List[dict]:
     params = {
         "q": query,
-        "maxResults": limit,
+        "maxResults": min(max(limit, 1), 40),
         "printType": "books",
     }
     if GOOGLE_API_KEY:
@@ -98,14 +184,29 @@ def _search_google_books(query: str, limit: int) -> List[dict]:
         if info.get("subtitle"):
             title = f"{title}: {info['subtitle']}"
 
+        image_links = info.get("imageLinks") or {}
+        thumb = _to_https(image_links.get("thumbnail") or image_links.get("smallThumbnail") or "")
+        link = _to_https(
+            info.get("infoLink")
+            or info.get("canonicalVolumeLink")
+            or info.get("previewLink")
+            or ""
+        )
+        desc = re.sub(r"\s+", " ", info.get("description") or "").strip()
+        if len(desc) > 220:
+            desc = desc[:217].rsplit(" ", 1)[0] + "..."
+
         results.append(
             {
                 "title": title,
                 "author": ", ".join(info.get("authors", [])),
+                "category": ", ".join((info.get("categories") or [])[:2]),
                 "publisher": info.get("publisher", ""),
                 "year": (info.get("publishedDate") or "")[:4],
                 "isbn": isbn,
-                "link": info.get("infoLink", ""),
+                "description": desc,
+                "link": link,
+                "thumbnail": thumb,
                 "source": "Google Books",
             }
         )
@@ -116,7 +217,7 @@ def _search_open_library(query: str, limit: int) -> List[dict]:
     params = {
         "q": query,
         "limit": limit,
-        "fields": "title,subtitle,author_name,publisher,first_publish_year,isbn,key",
+        "fields": "title,subtitle,author_name,publisher,first_publish_year,isbn,key,cover_i",
     }
     resp = requests.get(OPEN_LIBRARY_URL, params=params, timeout=TIMEOUT)
     resp.raise_for_status()
@@ -127,18 +228,68 @@ def _search_open_library(query: str, limit: int) -> List[dict]:
         if doc.get("subtitle"):
             title = f"{title}: {doc['subtitle']}"
         key = doc.get("key", "")
+        cover_id = doc.get("cover_i")
         results.append(
             {
                 "title": title,
                 "author": ", ".join(doc.get("author_name", [])[:3]),
+                "category": "",
                 "publisher": (doc.get("publisher") or [""])[0],
                 "year": str(doc.get("first_publish_year", "") or ""),
                 "isbn": (doc.get("isbn") or [""])[0],
+                "description": "",
                 "link": f"https://openlibrary.org{key}" if key else "",
+                "thumbnail": f"https://covers.openlibrary.org/b/id/{cover_id}-M.jpg" if cover_id else "",
                 "source": "Open Library",
             }
         )
     return results
+
+
+def _score_book(book: dict, q_norm: str, ref_norm: str) -> float:
+    """Chấm điểm mức độ khớp giữa kết quả online và chữ OCR / truy vấn."""
+    title_main = book["title"].split(":")[0]
+    title_norm = _norm(title_main)
+    author_norm = _norm(book.get("author", ""))
+    book_text = _norm(f"{book['title']} {book.get('author', '')}")
+
+    q_set = fuzz.token_set_ratio(q_norm, book_text)
+    ref_title_set = fuzz.token_set_ratio(title_norm, ref_norm) if title_norm else 0.0
+    ref_partial = fuzz.partial_ratio(title_norm, ref_norm) if len(title_norm) >= 5 else ref_title_set
+
+    score = 0.55 * q_set + 0.30 * ref_title_set + 0.15 * ref_partial
+
+    if author_norm and len(author_norm) >= 4:
+        if fuzz.token_set_ratio(author_norm, ref_norm) >= 80:
+            score += 8.0
+
+    # Tránh sách 1 từ quá ngắn ăn điểm cao khi truy vấn có nhiều từ khác
+    if len(title_norm.split()) == 1 and len(q_norm.split()) >= 2 and title_norm != q_norm:
+        score = min(score, 62.0)
+
+    return round(min(score, 100.0), 1)
+
+
+def _fetch_for_query(query: str, limit: int) -> List[dict]:
+    global _google_cooldown_until
+    raw: List[dict] = []
+    if time.time() >= _google_cooldown_until:
+        try:
+            raw.extend(_search_google_books(query, limit))
+        except requests.HTTPError as exc:
+            status = exc.response.status_code if exc.response is not None else None
+            if status == 429:
+                _google_cooldown_until = time.time() + 60
+            print(f"[book_lookup] _search_google_books lỗi: {exc}")
+        except requests.RequestException as exc:
+            print(f"[book_lookup] _search_google_books lỗi: {exc}")
+
+    if len(raw) < limit:
+        try:
+            raw.extend(_search_open_library(query, limit))
+        except requests.RequestException as exc:
+            print(f"[book_lookup] _search_open_library lỗi: {exc}")
+    return raw
 
 
 # --------------------------------------------------------------------------
@@ -148,44 +299,58 @@ def search_online_books(
     query: str,
     max_results: int = 5,
     min_score: int = 40,
+    ocr_text: str = "",
+    queries: Optional[Sequence[str]] = None,
 ) -> List[dict]:
     """
-    Tìm sách online. Trả về danh sách đã xếp theo độ giống (score 0-100).
+    Tìm sách online trên Google Books (Open Library dự phòng).
+    Trả về danh sách đã xếp theo độ giống (score 0-100) với ảnh/truy vấn.
     Không bao giờ raise lỗi mạng: nếu cả 2 nguồn lỗi thì trả về [].
     """
-    query = (query or "").strip()
-    if len(query) < 3:
+    candidate_queries: List[str] = []
+    for q in ([query] + list(queries or [])):
+        q = (q or "").strip()
+        if len(q) >= 3 and q not in candidate_queries:
+            candidate_queries.append(q)
+    if not candidate_queries:
         return []
 
-    cache_key = _norm(query)
+    ref_norm = _norm(ocr_text or candidate_queries[0])
+    cache_key = f"{_norm(candidate_queries[0])}|{ref_norm[:80]}|{min_score}"
     cached = _cache.get(cache_key)
     if cached and time.time() - cached[0] < CACHE_TTL:
         return cached[1][:max_results]
 
-    raw: List[dict] = []
-    for fetch in (_search_google_books, _search_open_library):
-        try:
-            raw.extend(fetch(query, max_results * 2))
-        except requests.RequestException as exc:
-            print(f"[book_lookup] {fetch.__name__} lỗi: {exc}")
-        if len(raw) >= max_results:  # Google Books đủ kết quả thì khỏi gọi nguồn 2
+    q_norm = _norm(candidate_queries[0])
+    seen = set()
+    scored_all: List[dict] = []
+
+    for idx, q in enumerate(candidate_queries):
+        raw = _fetch_for_query(q, max_results * 2)
+        for book in raw:
+            if not book["title"]:
+                continue
+            key = _norm(f"{book['title']} {book.get('author', '')}")
+            if key in seen:
+                continue
+            seen.add(key)
+            book["score"] = _score_book(book, _norm(q), ref_norm)
+            if not book.get("link"):
+                book["link"] = google_books_search_url(book["title"], book.get("author", ""))
+            scored_all.append(book)
+
+        best_so_far = max((b["score"] for b in scored_all), default=0.0)
+        if len(scored_all) >= max_results and best_so_far >= max(min_score, 65):
+            break
+        if idx == 0 and best_so_far >= 80:
             break
 
-    q_norm = _norm(query)
-    seen = set()
-    ranked = []
-    for book in raw:
-        if not book["title"]:
-            continue
-        text = _norm(f"{book['title']} {book['author']}")
-        if text in seen:
-            continue
-        seen.add(text)
-        book["score"] = round(fuzz.token_set_ratio(q_norm, text), 1)
-        if book["score"] >= min_score:
-            ranked.append(book)
+    scored_all.sort(key=lambda b: b["score"], reverse=True)
+    ranked = [b for b in scored_all if b["score"] >= min_score]
+    if not ranked and scored_all:
+        # Giữ lại tối đa vài kết quả gần nhất nếu >= 25% để tránh trả về rỗng hoàn toàn
+        ranked = [b for b in scored_all if b["score"] >= 25][:max_results]
 
-    ranked.sort(key=lambda b: b["score"], reverse=True)
     _cache[cache_key] = (time.time(), ranked)
     return ranked[:max_results]
 
@@ -197,10 +362,6 @@ def save_to_books_json(books: List[dict], path: str = "books.json") -> int:
     """
     Thêm sách mới vào books.json, bỏ qua sách đã có (so theo tiêu đề đã chuẩn hóa).
     Trả về số sách thực sự được thêm.
-
-    LƯU Ý: đổi tên khóa trong dict `entry` bên dưới cho khớp với cấu trúc
-    books.json hiện tại của bạn. Trên Render bản free, ổ đĩa bị xóa mỗi lần
-    deploy/restart, nên dữ liệu thêm lúc chạy sẽ không được giữ lại lâu dài.
     """
     try:
         with open(path, "r", encoding="utf-8") as f:
@@ -208,7 +369,6 @@ def save_to_books_json(books: List[dict], path: str = "books.json") -> int:
     except (FileNotFoundError, json.JSONDecodeError):
         data = []
 
-    # Hỗ trợ cả dạng list và dạng {"books": [...]}
     container = data["books"] if isinstance(data, dict) and "books" in data else data
     existing = {_norm(str(b.get("title", ""))) for b in container if isinstance(b, dict)}
 
@@ -235,4 +395,4 @@ def save_to_books_json(books: List[dict], path: str = "books.json") -> int:
 
 if __name__ == "__main__":
     for r in search_online_books("Nhà giả kim Paulo Coelho"):
-        print(f"{r['score']:>5}  {r['title']} - {r['author']} ({r['year']}) [{r['source']}]")
+        print(f"{r['score']:>5}  {r['title']} - {r['author']} ({r['year']}) [{r['source']}] -> {r['link']}")
