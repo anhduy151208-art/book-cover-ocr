@@ -1,5 +1,5 @@
 """Tìm sách từ ảnh bìa: Tesseract + underthesea -> books.json -> AI Gemini (nếu cần) -> tra online."""
-import base64, html, io, json, os, re, traceback, time, unicodedata
+import base64, html, io, json, os, re, sys, traceback, time, unicodedata
 from urllib.parse import quote_plus
 
 import gradio as gr
@@ -9,10 +9,12 @@ from PIL import Image, ImageOps
 from rapidfuzz import fuzz
 from underthesea import chunk
 
+sys.stdout.reconfigure(line_buffering=True)  # in log ra ngay trên Render
 os.environ["OMP_THREAD_LIMIT"] = "1"  # Tesseract chạy nhanh hơn trên máy ít CPU
 GEMINI_KEY = os.environ.get("GEMINI_API_KEY")
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
 BOOKS_KEY = os.environ.get("GOOGLE_BOOKS_API_KEY")
+GEMINI_NOTE = ""  # trạng thái lần gọi Gemini gần nhất, hiện trong ô "Chữ đọc được"
 
 
 def plain(s):
@@ -59,7 +61,10 @@ def keywords(text):
 
 def read_gemini(img):
     """Trả về (tên sách, tác giả); ('', '') nếu không có key hoặc lỗi."""
+    global GEMINI_NOTE
+    GEMINI_NOTE = ""
     if not GEMINI_KEY:
+        GEMINI_NOTE = "chưa có GEMINI_API_KEY"
         return "", ""
     small = img.convert("RGB")
     small.thumbnail((1200, 1200))
@@ -76,16 +81,19 @@ def read_gemini(img):
         r = requests.post(f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent",
                           headers={"x-goog-api-key": GEMINI_KEY}, json=body, timeout=40)
         if not r.ok:
-            print("Gemini lỗi:", r.status_code, r.text[:300])
+            GEMINI_NOTE = f"lỗi {r.status_code} (model: {GEMINI_MODEL}): {r.text[:300]}"
+            print("Gemini", GEMINI_NOTE)
             return "", ""
         raw = r.json()["candidates"][0]["content"]["parts"][0]["text"]
-        print("Gemini trả về:", raw[:200])
+        GEMINI_NOTE = f"trả về {raw[:200]}"
+        print("Gemini", GEMINI_NOTE)
         data = json.loads(raw)
         if isinstance(data, list):  # đôi khi model trả về danh sách
             data = data[0] if data else {}
         return str(data.get("title") or ""), str(data.get("author") or "")
     except Exception as e:
-        print("Gemini lỗi:", type(e).__name__, e)
+        GEMINI_NOTE = f"lỗi {type(e).__name__}: {e}"
+        print("Gemini", GEMINI_NOTE)
         return "", ""
 
 
@@ -260,7 +268,7 @@ def scan(img):
         results[key] = {**online, **b, "match": max(sc, online.get("match", 0))}
     ranked = sorted(results.values(), key=lambda b: (-b["match"], -len(b["title"])))[:3]
 
-    note = f"AI đọc: {title} - {author}" if title else f"Từ khóa: {', '.join(keywords(text))}\n\n{text}"
+    note = f"[Gemini] {GEMINI_NOTE}\n\n" + (f"AI đọc: {title} - {author}" if title else f"Từ khóa: {', '.join(keywords(text))}\n\n{text}")
     if ranked and ranked[0]["match"] >= 85:
         return show("✅ Khớp với tên sách trên bìa", ranked, "good"), note
     if ranked:
