@@ -5,7 +5,7 @@ from urllib.parse import quote_plus
 import gradio as gr
 import pytesseract
 import requests
-from PIL import Image, ImageOps
+from PIL import Image, ImageOps, ImageFilter, ImageEnhance
 from rapidfuzz import fuzz
 from underthesea import chunk
 
@@ -38,14 +38,60 @@ BOOKS = load_books()
 
 # ---------- Đọc bìa ----------
 def read_tesseract(img):
-    """Đọc từng lượt và trả chữ cộng dồn, để dừng sớm khi đã tìm ra sách."""
-    g = ImageOps.autocontrast(img.convert("L"), cutoff=1)
-    g = g.resize((900, int(g.height * 900 / g.width)))
-    lines = []
-    for im, psm in ((g, 3), (g, 11), (ImageOps.invert(g), 11)):
-        text = pytesseract.image_to_string(im, lang="vie", config=f"--psm {psm}", timeout=20)
-        lines += [l.strip() for l in text.splitlines() if len(plain(l)) >= 3]
-        yield "\n".join(dict.fromkeys(lines))
+    """OCR nhiều cách xử lý ảnh và nhiều chế độ bố cục để tăng khả năng đọc bìa."""
+    # Chuẩn hóa ảnh và phóng to: chữ nhỏ trên bìa thường khó nhận diện.
+    original = ImageOps.exif_transpose(img).convert("RGB")
+    gray = ImageOps.grayscale(original)
+    target_width = 1800
+    if gray.width < target_width:
+        new_height = max(1, int(gray.height * target_width / gray.width))
+        gray = gray.resize((target_width, new_height), Image.Resampling.LANCZOS)
+
+    gray = ImageOps.autocontrast(gray, cutoff=1)
+    gray = ImageEnhance.Contrast(gray).enhance(1.35)
+    sharp = gray.filter(ImageFilter.UnsharpMask(radius=2, percent=160, threshold=3))
+
+    # Tạo các phiên bản ảnh: xám rõ nét, làm nét, nhị phân ở hai ngưỡng.
+    variants = [gray, sharp]
+    for threshold in (145, 180):
+        bw = sharp.point(lambda px, t=threshold: 255 if px > t else 0)
+        variants.append(bw)
+
+    # PSM 6: một khối chữ; 11/12: chữ rải rác; 3: tự phân tích bố cục.
+    psms = (6, 11, 12, 3)
+    languages = ("vie+eng", "vie", "eng")
+    collected = []
+    seen = set()
+
+    for im in variants:
+        for psm in psms:
+            text = ""
+            last_error = None
+            for lang in languages:
+                try:
+                    text = pytesseract.image_to_string(
+                        im,
+                        lang=lang,
+                        config=f"--oem 3 --psm {psm} -c preserve_interword_spaces=1",
+                        timeout=12,
+                    )
+                    if text.strip():
+                        break
+                except Exception as exc:
+                    last_error = exc
+            if not text.strip() and last_error:
+                print("Tesseract OCR lỗi:", str(last_error)[:250])
+
+            for line in text.splitlines():
+                line = re.sub(r"\s+", " ", line).strip()
+                key = plain(line)
+                if len(key) >= 3 and key not in seen:
+                    seen.add(key)
+                    collected.append(line)
+
+            # Trả kết quả sau từng lượt để scan() có thể kiểm tra tên sách sớm.
+            if collected:
+                yield "\n".join(collected)
 
 
 def keywords(text):
