@@ -246,6 +246,12 @@ def get_ocr_predictor(det_arch=None, reco_arch=None, assume_straight_pages=True)
             )
             if torch.cuda.is_available():
                 predictor = predictor.cuda()
+            try:  # hạ ngưỡng nhị phân hóa để phát hiện cả chữ mờ, chữ nhỏ, chữ trên nền màu
+                post = predictor.det_predictor.model.postprocessor
+                post.bin_thresh = float(os.environ.get("DOCTR_BIN_THRESH", "0.2"))
+                post.box_thresh = float(os.environ.get("DOCTR_BOX_THRESH", "0.1"))
+            except Exception:
+                pass
             _PREDICTOR_CACHE[key] = predictor
         return predictor
 
@@ -368,17 +374,26 @@ def clean_ocr_text(text):
     return "\n".join(lines)
 
 
+def _geom_box(geom):
+    """(x_giữa, y_giữa, cao) tương đối 0..1 từ hình học 2 điểm hoặc 4 điểm của docTR."""
+    xs = [pt[0] for pt in geom]
+    ys = [pt[1] for pt in geom]
+    return (min(xs) + max(xs)) / 2.0, (min(ys) + max(ys)) / 2.0, max(ys) - min(ys)
+
+
 def _run_doctr(predictor, rgb_image, min_conf=25):
     with _PREDICTOR_RUN_LOCK:
         doc_result = predictor([rgb_image])
     exported = doc_result.export()
 
     lines = []
+    items = []
     confs = []
     for page in exported.get("pages", []):
         for block in page.get("blocks", []):
             for line in block.get("lines", []):
                 words = []
+                line_confs = []
                 for w in line.get("words", []):
                     val = str(w.get("value", "")).strip()
                     conf = float(w.get("confidence", 0.0)) * 100.0
@@ -388,12 +403,22 @@ def _run_doctr(predictor, rgb_image, min_conf=25):
                         continue
                     words.append(val)
                     confs.append(conf)
+                    line_confs.append(conf)
                 if words:
-                    lines.append(" ".join(words))
+                    joined = " ".join(words)
+                    lines.append(joined)
+                    text_line = clean_ocr_text(joined)
+                    geom = line.get("geometry")
+                    if text_line and geom:
+                        x, y, h = _geom_box(geom)
+                        items.append({
+                            "text": text_line, "x": x, "y": y, "h": h,
+                            "conf": sum(line_confs) / len(line_confs),
+                        })
 
     text = clean_ocr_text("\n".join(lines))
     avg_conf = round(sum(confs) / len(confs), 2) if confs else 0.0
-    return {"text": text, "confidence": avg_conf}
+    return {"text": text, "confidence": avg_conf, "lines": items}
 
 
 def _score_candidate(result):
@@ -504,6 +529,115 @@ def extract_text_with_confidence(
             while len(_OCR_CACHE) > _OCR_CACHE_MAXSIZE:
                 _OCR_CACHE.popitem(last=False)
 
+    return result
+
+
+def _make_bands(h, w, overlap=0.25):
+    """Chia ảnh thành 2-3 dải chồng nhau theo cạnh dài (bìa sách dọc -> các dải ngang)."""
+    length = max(h, w)
+    ratio = length / float(max(min(h, w), 1))
+    n = 2 if ratio < 1.35 else 3
+    size = length / (n - (n - 1) * overlap)
+    step = size * (1.0 - overlap)
+    return [(int(round(i * step)), int(round(min(length, i * step + size)))) for i in range(n)]
+
+
+def _contrast_variant(rgb):
+    """Chọn kênh màu có độ tương phản cao nhất (chữ trắng trên nền đỏ rõ nhất ở kênh G/B) + CLAHE."""
+    chans = [rgb[:, :, 0], rgb[:, :, 1], rgb[:, :, 2], cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)]
+    best = max(chans, key=lambda c: float(c.std()))
+    clahe = cv2.createCLAHE(clipLimit=2.5, tileGridSize=(8, 8))
+    return cv2.cvtColor(clahe.apply(best), cv2.COLOR_GRAY2RGB)
+
+
+def merge_ocr_lines(groups, same_area=0.10):
+    """Gộp dòng chữ từ nhiều lượt OCR: bỏ dòng trùng (so không dấu), giữ bản chắc hơn / dài hơn,
+    sắp xếp từ trên xuống dưới."""
+    merged = []
+    for group in groups:
+        for it in group:
+            key = strip_accents(it["text"])
+            if len(key) < 2:
+                continue
+            same = None
+            for m in merged:
+                if abs(m["y"] - it["y"]) > same_area or abs(m["x"] - it["x"]) > 0.6:
+                    continue
+                mk = m["key"]
+                short = min(key, mk, key=len)
+                if key == mk or SequenceMatcher(None, key, mk).ratio() >= 0.86:
+                    same = (m, it["conf"] > m["conf"])
+                elif len(short) >= 4 and (key in mk or mk in key):
+                    same = (m, len(key) > len(mk))
+                if same:
+                    break
+            if same:
+                m, replace = same
+                if replace:
+                    m.update(text=it["text"], key=key, conf=it["conf"], h=max(m["h"], it["h"]))
+            else:
+                merged.append({**it, "key": key})
+    merged.sort(key=lambda m: (round(m["y"] * 50), m["x"]))
+    text = "\n".join(m["text"] for m in merged)
+    conf = round(sum(m["conf"] for m in merged) / len(merged), 2) if merged else 0.0
+    lines = [{k: v for k, v in m.items() if k != "key"} for m in merged]
+    return {"text": text, "confidence": conf, "lines": lines}
+
+
+def extract_text_deep(
+    image_input,
+    base=None,
+    det_arch=None,
+    reco_arch=None,
+    min_conf=20,
+    use_cache=True,
+    **_ignored,
+):
+    """Đọc kỹ TOÀN BỘ ảnh: lượt đọc cả ảnh (base, nếu đã có) + các dải chồng nhau phóng to
+    với kênh tương phản cao nhất, rồi gộp. Bắt được chữ nhỏ / chữ trên nền màu mà 1 lượt bỏ sót."""
+    image = load_image(image_input)
+    det = det_arch or DEFAULT_DET_ARCH
+    reco = reco_arch or DEFAULT_RECO_ARCH
+    cache_key = None
+    if use_cache:
+        cache_key = _make_cache_key(image, det, reco, True, min_conf, False, "deep")
+        with _OCR_CACHE_LOCK:
+            cached = _OCR_CACHE.get(cache_key)
+            if cached is not None:
+                _OCR_CACHE.move_to_end(cache_key)
+                return dict(cached)
+
+    predictor = get_ocr_predictor(det_arch=det, reco_arch=reco)
+    height, width = image.shape[:2]
+    groups = []
+    if base and base.get("lines"):
+        groups.append(base["lines"])
+    else:
+        whole = _recognize_with_strategy(predictor, image, smart_retry=False, min_conf=25)
+        groups.append(whole.get("lines", []))
+
+    horizontal = height >= width           # bìa dọc -> chia dải ngang
+    total = float(height if horizontal else width)
+    for a, b in _make_bands(height, width):
+        crop = image[a:b, :] if horizontal else image[:, a:b]
+        prepared = _contrast_variant(preprocess_image(crop))
+        res = _run_doctr(predictor, prepared, min_conf=min_conf)
+        off, span = a / total, (b - a) / total
+        tile = []
+        for ln in res["lines"]:
+            if horizontal:
+                tile.append({**ln, "y": off + ln["y"] * span, "h": ln["h"] * span})
+            else:
+                tile.append({**ln, "x": off + ln["x"] * span})
+        groups.append(tile)
+
+    result = merge_ocr_lines(groups)
+    if use_cache and cache_key is not None:
+        with _OCR_CACHE_LOCK:
+            _OCR_CACHE[cache_key] = dict(result)
+            _OCR_CACHE.move_to_end(cache_key)
+            while len(_OCR_CACHE) > _OCR_CACHE_MAXSIZE:
+                _OCR_CACHE.popitem(last=False)
     return result
 
 
@@ -660,8 +794,18 @@ def _book_fields(book):
     return prepared
 
 
-def _score_book(book, keyword_pairs, raw_text_norm, raw_text_ascii):
-    fields = _book_fields(book)
+def prepare_index(books):
+    """Tính sẵn trường đã chuẩn hóa của từng sách (làm 1 lần lúc khởi động, không làm lại mỗi lần quét)."""
+    index = []
+    for book in books:
+        title_norm = normalize(book.get("title", ""))
+        index.append((book, _book_fields(book), (title_norm, strip_accents(title_norm))))
+    return index
+
+
+def _score_book(book, keyword_pairs, raw_text_norm, raw_text_ascii, fields=None, title_pair=None):
+    if fields is None:
+        fields = _book_fields(book)
     if not fields:
         return 0.0, []
 
@@ -688,8 +832,10 @@ def _score_book(book, keyword_pairs, raw_text_norm, raw_text_ascii):
     else:
         keyword_total = 0.0
 
-    title_norm = normalize(book.get("title", ""))
-    title_ascii = strip_accents(title_norm)
+    if title_pair is None:
+        _t = normalize(book.get("title", ""))
+        title_pair = (_t, strip_accents(_t))
+    title_norm, title_ascii = title_pair
     raw_bonus_score = 0.0
     if raw_text_norm and title_norm:
         if title_norm in raw_text_norm:
@@ -711,15 +857,19 @@ def _score_book(book, keyword_pairs, raw_text_norm, raw_text_ascii):
     return round(min(final_score, 100.0), 2), matched_keywords
 
 
-def search_books(keywords, raw_text="", books=None, top_k=5, min_score=40.0):
-    """Truy vấn danh sách sách phù hợp nhất từ từ khóa OCR."""
-    if books is None:
-        books = SAMPLE_BOOKS
+def search_books(keywords, raw_text="", books=None, top_k=5, min_score=40.0, index=None):
+    """Truy vấn danh sách sách phù hợp nhất từ từ khóa OCR.
 
-    keyword_pairs = []
+    Truyền `index=prepare_index(books)` để dùng chỉ mục tính sẵn (nhanh hơn rõ rệt khi CSDL lớn).
+    """
+    if index is None:
+        index = prepare_index(books if books is not None else SAMPLE_BOOKS)
+
+    keyword_pairs, seen_kw = [], set()
     for kw in keywords or []:
         kw_norm = normalize(kw)
-        if kw_norm:
+        if kw_norm and kw_norm not in seen_kw:
+            seen_kw.add(kw_norm)
             keyword_pairs.append((kw, kw_norm, strip_accents(kw_norm)))
 
     raw_text_norm = normalize(raw_text) if raw_text else ""
@@ -729,8 +879,10 @@ def search_books(keywords, raw_text="", books=None, top_k=5, min_score=40.0):
         return []
 
     scored = []
-    for book in books:
-        score, matched = _score_book(book, keyword_pairs, raw_text_norm, raw_text_ascii)
+    for book, fields, title_pair in index:
+        score, matched = _score_book(
+            book, keyword_pairs, raw_text_norm, raw_text_ascii, fields=fields, title_pair=title_pair
+        )
         if score >= min_score:
             scored.append(
                 {
@@ -744,7 +896,7 @@ def search_books(keywords, raw_text="", books=None, top_k=5, min_score=40.0):
     return scored[:top_k]
 
 
-def search_by_query(query, books=None, top_k=5, min_score=40.0):
+def search_by_query(query, books=None, top_k=5, min_score=40.0, index=None):
     """Tìm kiếm trực tiếp theo chuỗi truy vấn người dùng nhập."""
     query_norm = normalize(query)
     if not query_norm:
@@ -757,6 +909,7 @@ def search_by_query(query, books=None, top_k=5, min_score=40.0):
         books=books,
         top_k=top_k,
         min_score=min_score,
+        index=index,
     )
 
 

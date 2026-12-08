@@ -18,16 +18,23 @@ import os
 import re
 import time
 import unicodedata
+from concurrent.futures import ThreadPoolExecutor
 from typing import Dict, List, Optional, Sequence
 from urllib.parse import quote_plus
 
 import requests
 from rapidfuzz import fuzz
 
+# Dùng chung 1 Session: giữ kết nối TLS, các lần tra cứu sau nhanh hơn rõ rệt.
+_session = requests.Session()
+_session.headers.update({"User-Agent": "BookScan/1.0 (book cover OCR)"})
+
 GOOGLE_BOOKS_URL = "https://www.googleapis.com/books/v1/volumes"
 OPEN_LIBRARY_URL = "https://openlibrary.org/search.json"
-TIMEOUT = 6  # giây
+TIMEOUT = (3, 5)  # (kết nối, đọc) giây
 CACHE_TTL = 60 * 60  # 1 giờ
+CACHE_MAX = 256
+MAX_WORKERS = 4
 
 # Nếu có API key thì đặt biến môi trường GOOGLE_BOOKS_API_KEY trên Render
 # (không bắt buộc, nhưng có key sẽ ít bị giới hạn lượt gọi hơn).
@@ -76,8 +83,11 @@ def _is_noise_line(line: str) -> bool:
     return any(noise in n for noise in _COVER_NOISE) and len(n.split()) <= 5
 
 
-def google_books_search_url(title: str, author: str = "") -> str:
-    """Tạo URL tìm kiếm trên Google Books khi sách chưa có link trực tiếp."""
+def google_books_search_url(title: str, author: str = "", isbn: str = "") -> str:
+    """URL Google Books: có ISBN thì mở thẳng cuốn sách, không thì tìm theo tên + tác giả."""
+    digits = re.sub(r"[^0-9Xx]", "", isbn or "")
+    if len(digits) in (10, 13):
+        return f"https://books.google.com/books?vid=ISBN{digits}"
     q = " ".join(part.strip() for part in (title, author) if part and part.strip())
     if not q:
         return "https://books.google.com/"
@@ -166,7 +176,7 @@ def _search_google_books(query: str, limit: int) -> List[dict]:
     if GOOGLE_API_KEY:
         params["key"] = GOOGLE_API_KEY
 
-    resp = requests.get(GOOGLE_BOOKS_URL, params=params, timeout=TIMEOUT)
+    resp = _session.get(GOOGLE_BOOKS_URL, params=params, timeout=TIMEOUT)
     resp.raise_for_status()
 
     results = []
@@ -219,7 +229,7 @@ def _search_open_library(query: str, limit: int) -> List[dict]:
         "limit": limit,
         "fields": "title,subtitle,author_name,publisher,first_publish_year,isbn,key,cover_i",
     }
-    resp = requests.get(OPEN_LIBRARY_URL, params=params, timeout=TIMEOUT)
+    resp = _session.get(OPEN_LIBRARY_URL, params=params, timeout=TIMEOUT)
     resp.raise_for_status()
 
     results = []
@@ -270,26 +280,43 @@ def _score_book(book: dict, q_norm: str, ref_norm: str) -> float:
     return round(min(score, 100.0), 1)
 
 
-def _fetch_for_query(query: str, limit: int) -> List[dict]:
+def _fetch_one(source: str, query: str, limit: int) -> Optional[List[dict]]:
+    """Gọi 1 nguồn cho 1 truy vấn. Trả về None nếu lỗi mạng (khác với [] = không có kết quả)."""
     global _google_cooldown_until
-    raw: List[dict] = []
-    if time.time() >= _google_cooldown_until:
-        try:
-            raw.extend(_search_google_books(query, limit))
-        except requests.HTTPError as exc:
-            status = exc.response.status_code if exc.response is not None else None
-            if status == 429:
-                _google_cooldown_until = time.time() + 60
-            print(f"[book_lookup] _search_google_books lỗi: {exc}")
-        except requests.RequestException as exc:
-            print(f"[book_lookup] _search_google_books lỗi: {exc}")
+    try:
+        if source == "google":
+            return _search_google_books(query, limit)
+        return _search_open_library(query, limit)
+    except requests.HTTPError as exc:
+        status = exc.response.status_code if exc.response is not None else None
+        if source == "google" and status == 429:
+            _google_cooldown_until = time.time() + 60
+        print(f"[book_lookup] {source} lỗi: {exc}")
+    except requests.RequestException as exc:
+        print(f"[book_lookup] {source} lỗi: {exc}")
+    return None
 
-    if len(raw) < limit:
-        try:
-            raw.extend(_search_open_library(query, limit))
-        except requests.RequestException as exc:
-            print(f"[book_lookup] _search_open_library lỗi: {exc}")
-    return raw
+
+def _gather(source: str, queries: Sequence[str], limit: int):
+    """Chạy song song các truy vấn trên 1 nguồn. Trả về ([(query, book)], số_lần_lỗi)."""
+    if len(queries) == 1:
+        outs = [_fetch_one(source, queries[0], limit)]
+    else:
+        with ThreadPoolExecutor(max_workers=min(MAX_WORKERS, len(queries))) as pool:
+            outs = list(pool.map(lambda q: _fetch_one(source, q, limit), queries))
+    pairs, failures = [], 0
+    for q, books in zip(queries, outs):
+        if books is None:
+            failures += 1
+            continue
+        pairs.extend((q, b) for b in books)
+    return pairs, failures
+
+
+def _cache_put(key: str, value: List[dict]) -> None:
+    if len(_cache) >= CACHE_MAX:
+        _cache.pop(next(iter(_cache)), None)  # bỏ mục cũ nhất
+    _cache[key] = (time.time(), value)
 
 
 # --------------------------------------------------------------------------
@@ -303,15 +330,20 @@ def search_online_books(
     queries: Optional[Sequence[str]] = None,
 ) -> List[dict]:
     """
-    Tìm sách online trên Google Books (Open Library dự phòng).
-    Trả về danh sách đã xếp theo độ giống (score 0-100) với ảnh/truy vấn.
-    Không bao giờ raise lỗi mạng: nếu cả 2 nguồn lỗi thì trả về [].
+    Tìm sách online: Google Books trước, chỉ gọi Open Library khi Google chưa cho kết quả đủ tốt.
+    Các truy vấn ứng viên được gọi SONG SONG. Chỉ trả về kết quả có score >= min_score
+    (không còn "vớt" kết quả điểm thấp để tránh hiện sách không liên quan).
+    Không bao giờ raise lỗi mạng: lỗi thì trả về [] và KHÔNG cache kết quả rỗng đó.
     """
     candidate_queries: List[str] = []
+    seen_q = set()
     for q in ([query] + list(queries or [])):
         q = (q or "").strip()
-        if len(q) >= 3 and q not in candidate_queries:
+        nq = _norm(q)  # "SỐ ĐỎ X" và "Số Đỏ X" là cùng 1 truy vấn, không gọi mạng 2 lần
+        if len(q) >= 3 and nq not in seen_q:
+            seen_q.add(nq)
             candidate_queries.append(q)
+    candidate_queries = candidate_queries[:3]
     if not candidate_queries:
         return []
 
@@ -321,13 +353,18 @@ def search_online_books(
     if cached and time.time() - cached[0] < CACHE_TTL:
         return cached[1][:max_results]
 
-    q_norm = _norm(candidate_queries[0])
     seen = set()
     scored_all: List[dict] = []
+    attempts = failures = 0
+    good_enough = max(min_score, 65)
 
-    for idx, q in enumerate(candidate_queries):
-        raw = _fetch_for_query(q, max_results * 2)
-        for book in raw:
+    for source in ("google", "openlibrary"):
+        if source == "google" and time.time() < _google_cooldown_until:
+            continue
+        pairs, failed = _gather(source, candidate_queries, max_results * 2)
+        attempts += len(candidate_queries)
+        failures += failed
+        for q, book in pairs:
             if not book["title"]:
                 continue
             key = _norm(f"{book['title']} {book.get('author', '')}")
@@ -338,20 +375,15 @@ def search_online_books(
             if not book.get("link"):
                 book["link"] = google_books_search_url(book["title"], book.get("author", ""))
             scored_all.append(book)
-
-        best_so_far = max((b["score"] for b in scored_all), default=0.0)
-        if len(scored_all) >= max_results and best_so_far >= max(min_score, 65):
-            break
-        if idx == 0 and best_so_far >= 80:
+        if max((b["score"] for b in scored_all), default=0.0) >= good_enough:
             break
 
     scored_all.sort(key=lambda b: b["score"], reverse=True)
     ranked = [b for b in scored_all if b["score"] >= min_score]
-    if not ranked and scored_all:
-        # Giữ lại tối đa vài kết quả gần nhất nếu >= 25% để tránh trả về rỗng hoàn toàn
-        ranked = [b for b in scored_all if b["score"] >= 25][:max_results]
 
-    _cache[cache_key] = (time.time(), ranked)
+    # Lỗi mạng toàn bộ thì không cache, để lần quét sau thử lại thay vì "nhớ" kết quả rỗng 1 giờ.
+    if not (attempts and failures >= attempts and not ranked):
+        _cache_put(cache_key, ranked)
     return ranked[:max_results]
 
 

@@ -1,15 +1,19 @@
 """Backend FastAPI + PWA: ảnh bìa sách -> OCR (docTR) -> từ khóa (underthesea) -> tìm sách & Google Books."""
+import asyncio
 import importlib.util
 import io
 import os
+import threading
 import time
 import traceback
 from pathlib import Path
 from urllib.parse import quote_plus
 
 from fastapi import FastAPI, File, Form, Query, UploadFile
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
+from starlette.concurrency import run_in_threadpool
 from PIL import Image, ImageDraw, ImageOps
 
 try:
@@ -56,10 +60,18 @@ def load_all_books():
 
 
 BOOKS = load_all_books()
+BOOK_INDEX = bco.prepare_index(BOOKS)  # chuẩn hóa sẵn 1 lần, mỗi lần quét không phải làm lại
+
+# Ngưỡng điểm tối thiểu để hiện kết quả tra online: dưới mức này gần như luôn là sách không liên quan.
+ONLINE_MIN_SCORE_OCR = 60
+ONLINE_MIN_SCORE_QUERY = 45
+MAX_PARALLEL_SCANS = int(os.environ.get("MAX_PARALLEL_SCANS", "2"))
+DEEP_READ = os.environ.get("DEEP_READ", "1") != "0"   # đọc kỹ toàn ảnh (tắt: DEEP_READ=0)
+MAX_IMAGE_SIDE = int(os.environ.get("MAX_IMAGE_SIDE", "1600"))
 
 STOP = set("""ban dich duoc doc viet nam yeu thich hien nay nxb nha xuat tai lan thu new edition
 bestseller best seller first news international tac gia tong hop tp hcm hn cuon sach hay nhat moi
-thoi dai dua den thanh cong""".split())
+thoi dai dua den thanh cong tu sach van hoc trong truong nha tre""".split())
 
 
 def ensure_pwa_icons():
@@ -129,9 +141,9 @@ def ensure_pwa_icons():
         img.convert("RGB").save(STATIC_DIR / name, format="PNG")
 
 
-def _fallback_google_books_url(title, author=""):
+def _fallback_google_books_url(title, author="", isbn=""):
     if google_books_search_url is not None:
-        return google_books_search_url(title, author)
+        return google_books_search_url(title, author, isbn)
     q = " ".join(part.strip() for part in (title, author) if part and part.strip())
     return f"https://books.google.com/books?q={quote_plus(q)}" if q else "https://books.google.com/"
 
@@ -146,7 +158,7 @@ def _enrich_result_item(item):
     b["source"] = b.get("source") or "CSDL nội bộ"
     b["link"] = _safe_http_url(b.get("link"))
     b["thumbnail"] = _safe_http_url(b.get("thumbnail"))
-    b["google_books_url"] = _fallback_google_books_url(b.get("title", ""), b.get("author", ""))
+    b["google_books_url"] = _fallback_google_books_url(b.get("title", ""), b.get("author", ""), b.get("isbn", ""))
     return {
         "book": b,
         "score": float(item.get("score", 0.0)),
@@ -154,7 +166,7 @@ def _enrich_result_item(item):
     }
 
 
-def online_fallback(text, min_score=45, from_ocr=True, keywords=None, ocr_text=""):
+def online_fallback(text, min_score=45, from_ocr=True, keywords=None, ocr_text="", hints=None):
     """Tra Google Books (Open Library dự phòng), giữ link + ảnh bìa để hiển thị kết quả gần nhất."""
     if search_online_books is None:
         return []
@@ -164,6 +176,9 @@ def online_fallback(text, min_score=45, from_ocr=True, keywords=None, ocr_text="
             if build_query_candidates is not None
             else [build_query(text)]
         )
+        # Truy vấn "đã sửa chính tả" từ CSDL nội bộ (vd "Số Đỏ Vũ Trọng Phụng") đặt lên đầu:
+        # chính xác hơn nhiều so với chữ OCR sai dấu như "so đó Vi Trọng Phụng".
+        queries = list(hints or []) + list(queries or [])
         query = queries[0] if queries else ""
         extra_queries = queries[1:]
     else:
@@ -175,7 +190,7 @@ def online_fallback(text, min_score=45, from_ocr=True, keywords=None, ocr_text="
         found = search_online_books(
             query,
             max_results=3,
-            min_score=min(min_score, 45),
+            min_score=ONLINE_MIN_SCORE_OCR if from_ocr else ONLINE_MIN_SCORE_QUERY,
             ocr_text=ocr_text or (text if from_ocr else ""),
             queries=extra_queries,
         )
@@ -184,6 +199,9 @@ def online_fallback(text, min_score=45, from_ocr=True, keywords=None, ocr_text="
         return []
     items = []
     for b in found:
+        # Kết quả online mà chữ trên bìa không hề nhắc tới tên sách/tác giả thì bỏ (trừ khi rất khớp).
+        if from_ocr and b["score"] < 80 and not really_on_cover(b, ocr_text or text):
+            continue
         raw_desc = b.get("description") or ""
         source = b.get("source", "Google Books")
         desc = f"{raw_desc} (Nguồn: {source})" if raw_desc else f"Kết quả tra cứu gần nhất từ {source}."
@@ -217,10 +235,24 @@ def check_env():
 
 
 ENV_WARNINGS = check_env()
-try:
-    bco.extract_keywords("khởi động", k=1)
-except Exception as e:
-    ENV_WARNINGS.append(f"underthesea chưa dùng được: {e}")
+READY = threading.Event()
+
+
+def warmup():
+    """Nạp sẵn docTR + underthesea ở luồng nền để lần quét đầu tiên không phải chờ tải mô hình."""
+    try:
+        import numpy as np
+        bco.extract_text_with_confidence(
+            np.full((320, 240, 3), 255, dtype=np.uint8), smart_retry=False, use_cache=False
+        )
+    except Exception as e:
+        ENV_WARNINGS.append(f"docTR chưa dùng được: {e}")
+    try:
+        bco.extract_keywords("khởi động", k=1)
+    except Exception as e:
+        ENV_WARNINGS.append(f"underthesea chưa dùng được: {e}")
+    READY.set()
+
 
 ensure_pwa_icons()
 
@@ -259,21 +291,37 @@ def _fuzzy_word_hit(word, words, threshold=82):
 
 
 def really_on_cover(book, text):
-    """Chỉ nhận sách nếu tên sách hoặc tên tác giả thực sự xuất hiện trong chữ OCR (cho phép sai 1 ký tự)."""
+    """Chỉ nhận sách nếu tên sách hoặc tên tác giả thực sự xuất hiện trong chữ OCR.
+
+    Cho phép OCR sai nhẹ: tên sách khớp mờ >= 60% số từ; tên tác giả cho phép sai 1 từ
+    (vd OCR đọc "Vi Trọng Phụng" thay vì "Vũ Trọng Phụng") miễn từ cuối (tên riêng) vẫn khớp.
+    """
     words = plain(text).split()
+    if not words:
+        return None
     title = plain(book.get("title", "").split(":")[0]).split()
-    author = " ".join(plain(book.get("author", "")).split())
-    title_hit = bool(title) and sum(_fuzzy_word_hit(w, words) for w in title) / len(title) >= 0.6
-    author_hit = len(author.split()) >= 2 and f" {author} " in f" {' '.join(words)} "
-    return "title" if title_hit else "author" if author_hit else None
+    title_hit = (
+        bool(title)
+        and (len(title) >= 2 or len(title[0]) >= 4)
+        and sum(_fuzzy_word_hit(w, words) for w in title) / len(title) >= 0.6
+    )
+    if title_hit:
+        return "title"
+    atoks = plain(book.get("author", "")).split()
+    if len(atoks) >= 2:
+        hits = [_fuzzy_word_hit(w, words) for w in atoks]
+        need = len(atoks) if len(atoks) == 2 else len(atoks) - 1
+        if sum(hits) >= need and hits[-1]:
+            return "author"
+    return None
 
 
-def search_pass(text, min_score):
-    """Từ khóa = cụm danh từ (underthesea) + từng dòng chữ trên bìa."""
-    nouns = bco.extract_keywords(text, k=12)
+def search_pass(text, min_score, use_nlp=True):
+    """Từ khóa = từng dòng chữ trên bìa (+ cụm danh từ của underthesea nếu use_nlp)."""
+    nouns = bco.extract_keywords(text, k=12) if use_nlp else []
     lines = [l for l in text.splitlines() if 2 <= len(l.split()) <= 7]
     kws = clean_keywords(nouns + lines)
-    res = bco.search_books(kws, raw_text=text, books=BOOKS, top_k=20, min_score=min_score)
+    res = bco.search_books(kws, raw_text=text, books=BOOKS, index=BOOK_INDEX, top_k=20, min_score=min_score)
     kept = []
     for r in res:
         hit = really_on_cover(r["book"], text)
@@ -284,6 +332,54 @@ def search_pass(text, min_score):
             kept.append(r)
     kept.sort(key=lambda r: r["score"], reverse=True)
     return kws, kept[:5]
+
+
+def _title_key(book):
+    return plain((book.get("title") or "").split(":")[0])
+
+
+def merge_with_online(local, online):
+    """Gộp kết quả CSDL nội bộ với Google Books: cùng tên sách thì giữ tên/tác giả nội bộ,
+    bổ sung ảnh bìa, ISBN, nhà xuất bản, link từ Google Books và lấy điểm cao hơn."""
+    by_title = {_title_key(x["book"]): x for x in online}
+    merged, used = [], set()
+    for r in local:
+        key = _title_key(r["book"])
+        o = by_title.get(key)
+        if o:
+            used.add(key)
+            extra = {k: v for k, v in o["book"].items()
+                     if v and k not in ("title", "author", "subtitle", "description", "category")}
+            r = {**r, "book": {**r["book"], **extra}, "score": max(r["score"], o["score"])}
+        merged.append(r)
+    merged += [x for x in online if _title_key(x["book"]) not in used]
+    merged.sort(key=lambda x: x["score"], reverse=True)
+    return merged
+
+
+def prominent_query(lines, n=2):
+    """Ghép n dòng chữ CAO nhất trên bìa (thường là tên sách + tác giả) thành 1 truy vấn."""
+    cand = []
+    for ln in lines or []:
+        words = ln["text"].split()
+        letters = sum(c.isalpha() for c in ln["text"])
+        toks = [bco.strip_accents(t) for t in bco.normalize(ln["text"]).split()]
+        if letters < 3 or letters / max(len(ln["text"]), 1) < 0.6 or not toks or all(t in STOP for t in toks):
+            continue
+        if len(words) > 8:
+            continue
+        cand.append(ln)
+    top, seen = [], set()
+    for ln in sorted(cand, key=lambda l: l.get("h", 0.0), reverse=True):
+        key = bco.strip_accents(ln["text"])
+        if key in seen:
+            continue
+        seen.add(key)
+        top.append(ln)
+        if len(top) == n:
+            break
+    top.sort(key=lambda l: (l["y"], l["x"]))   # giữ thứ tự đọc: tên sách trước, tác giả sau
+    return " ".join(l["text"] for l in top)
 
 
 def merge_lines(a, b):
@@ -300,13 +396,23 @@ def ocr_boost(img):
 def recognize(img, fast, min_score):
     t0 = time.perf_counter()
     r1 = bco.extract_text_with_confidence(img, smart_retry=False)
-    text, conf = r1["text"], r1["confidence"]
-    t_ocr = time.perf_counter() - t0
+    text, conf, lines = r1["text"], r1["confidence"], r1.get("lines", [])
     if fast and not text.strip():
         return None
+    deep_done = False
+    if not fast and DEEP_READ:
+        # Đọc kỹ TOÀN BỘ ảnh: cả ảnh + các dải chồng nhau phóng to, rồi gộp dòng chữ.
+        deep = bco.extract_text_deep(img, base=r1)
+        if deep["text"].strip():
+            text, conf, lines = deep["text"], deep["confidence"], deep["lines"]
+            deep_done = True
+    t_ocr = time.perf_counter() - t0
     t1 = time.perf_counter()
-    kws, res = search_pass(text, min_score)
-    if not fast and (not res or res[0]["score"] < 85):
+    # Lượt 1 chưa cần underthesea (chậm): nếu các dòng chữ đã khớp chắc 1 cuốn thì dừng luôn.
+    kws, res = search_pass(text, min_score, use_nlp=False)
+    if not res or res[0]["score"] < 85:
+        kws, res = search_pass(text, min_score, use_nlp=True)
+    if not fast and not deep_done and (not res or res[0]["score"] < 85):
         t2 = time.perf_counter()
         r2 = ocr_boost(img)
         t_ocr += time.perf_counter() - t2
@@ -322,11 +428,17 @@ def recognize(img, fast, min_score):
             r for r in res[1:]
             if r["score"] >= max(min_score, top - 15) and r["matched_keywords"]
         ]
-    if not res or res[0]["score"] < 80:
-        online = online_fallback(text, min_score=min_score, from_ocr=True, keywords=kws, ocr_text=text)
-        seen = {bco.normalize(x["book"]["title"]) for x in res}
-        res = res + [x for x in online if bco.normalize(x["book"]["title"]) not in seen]
-        res.sort(key=lambda x: x["score"], reverse=True)
+    # Luôn tra Google Books để lấy ảnh bìa, ISBN, link; rồi gộp với kết quả CSDL nội bộ.
+    # Truy vấn ưu tiên: (1) tên+tác giả đã sửa chính tả từ CSDL nội bộ, (2) các dòng chữ to nhất trên bìa.
+    hints = []
+    if res:
+        top_book = res[0]["book"]
+        hints.append(f"{top_book.get('title', '').split(':')[0]} {top_book.get('author', '')}".strip())
+    big = prominent_query(lines)
+    if big:
+        hints.append(big)
+    online = online_fallback(text, min_score=min_score, from_ocr=True, keywords=kws, ocr_text=text, hints=hints)
+    res = merge_with_online(res, online)
     return {
         "text": text,
         "conf": conf,
@@ -338,7 +450,12 @@ def recognize(img, fast, min_score):
 
 
 app = FastAPI(title="BookScan - Nhận diện sách từ ảnh bìa")
+app.add_middleware(GZipMiddleware, minimum_size=800)
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+_scan_slots = asyncio.Semaphore(MAX_PARALLEL_SCANS)  # tránh nhiều ảnh cùng lúc làm tràn RAM gói free
+
+if os.environ.get("NO_WARMUP") != "1":
+    threading.Thread(target=warmup, daemon=True).start()
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -348,6 +465,8 @@ async def index():
 
 @app.get("/manifest.webmanifest")
 async def manifest():
+    if not (STATIC_DIR / "manifest.webmanifest").is_file():
+        return Response(status_code=404)
     return FileResponse(
         STATIC_DIR / "manifest.webmanifest",
         media_type="application/manifest+json",
@@ -357,6 +476,8 @@ async def manifest():
 
 @app.get("/sw.js")
 async def service_worker():
+    if not (STATIC_DIR / "sw.js").is_file():
+        return Response(status_code=404)
     return FileResponse(
         STATIC_DIR / "sw.js",
         media_type="application/javascript",
@@ -374,7 +495,7 @@ async def favicon():
 
 @app.get("/api/health")
 async def health():
-    return {"status": "ok", "books_count": len(BOOKS), "warnings": ENV_WARNINGS}
+    return {"status": "ok", "ready": READY.is_set(), "books_count": len(BOOKS), "warnings": ENV_WARNINGS}
 
 
 @app.get("/api/books")
@@ -386,9 +507,9 @@ async def get_books():
 async def api_search(q: str = Query("", max_length=200)):
     if not q or not q.strip():
         return {"query": "", "results": []}
-    results = bco.search_by_query(q, books=BOOKS, top_k=5)
+    results = bco.search_by_query(q, books=BOOKS, top_k=5, index=BOOK_INDEX)
     if not results or results[0]["score"] < 80:
-        online = online_fallback(q, from_ocr=False)
+        online = await run_in_threadpool(online_fallback, q, from_ocr=False)
         seen = {bco.normalize(x["book"]["title"]) for x in results}
         results = sorted(
             results + [x for x in online if bco.normalize(x["book"]["title"]) not in seen],
@@ -396,6 +517,16 @@ async def api_search(q: str = Query("", max_length=200)):
             reverse=True,
         )[:5]
     return {"query": q.strip(), "results": [_enrich_result_item(r) for r in results]}
+
+
+def decode_image(raw_bytes, max_side=MAX_IMAGE_SIDE):
+    """Giải mã ảnh, xoay theo EXIF, thu nhỏ để OCR nhanh hơn."""
+    with Image.open(io.BytesIO(raw_bytes)) as pil_img:
+        pil_img.draft("RGB", (max_side * 2, max_side * 2))  # JPEG: giải mã ở độ phân giải thấp -> nhanh hơn
+        img = ImageOps.exif_transpose(pil_img).convert("RGB")
+    if max(img.size) > max_side:
+        img.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
+    return img
 
 
 @app.post("/api/scan")
@@ -410,15 +541,13 @@ async def api_scan(
         return JSONResponse({"error": "File ảnh rỗng."}, status_code=400)
 
     try:
-        with Image.open(io.BytesIO(raw_bytes)) as pil_img:
-            img = ImageOps.exif_transpose(pil_img).convert("RGB")
-            if max(img.size) > 1280:
-                img.thumbnail((1280, 1280), Image.Resampling.LANCZOS)
+        img = await run_in_threadpool(decode_image, raw_bytes)
     except Exception:
         return JSONResponse({"error": "Không đọc được file ảnh. Vui lòng chọn ảnh JPG/PNG hợp lệ."}, status_code=400)
 
     try:
-        result = recognize(img, fast=fast, min_score=min_score)
+        async with _scan_slots:
+            result = await run_in_threadpool(recognize, img, fast, min_score)
     except Exception as e:
         traceback.print_exc()
         return JSONResponse({"error": f"Có lỗi khi xử lý ảnh: {e}"}, status_code=500)
