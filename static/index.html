@@ -74,8 +74,8 @@
     <summary>Tùy chọn</summary>
     <div class="body">
       <label class="opt">
-        <span>Điểm khớp tối thiểu: <b id="msVal">40</b><small>Thấp hơn thì ra nhiều kết quả hơn nhưng kém chắc chắn.</small></span>
-        <input type="range" id="minScore" min="20" max="90" step="5" value="40">
+        <span>Điểm khớp tối thiểu: <b id="msVal">55</b><small>Thấp hơn thì ra nhiều kết quả hơn nhưng kém chắc chắn.</small></span>
+        <input type="range" id="minScore" min="20" max="90" step="5" value="55">
       </label>
     </div>
   </details>
@@ -176,26 +176,30 @@
     let s = (hits / title.length) * 85;
     const authors = vol.authors || [];
     if (authors.some((a) => { const aw = words(a); return aw.length >= 2 && aw.every((w) => wordHit(w, set, list)); })) s += 15;
+    let authorHit = false;
+    if (authors.some((a) => { const aw = words(a); return aw.length >= 2 && aw.every((w) => wordHit(w, set, list)); })) authorHit = true;
+    if (authorHit && s < 58) s = 58;
     return Math.min(100, Math.round(s));
   }
 
   /* ---------- OCR ---------- */
-  async function prepare(file) {
+  async function prepare(file, invert) {
     const bmp = await createImageBitmap(file, { imageOrientation: "from-image" });
     const target = 1600;
     const scale = Math.min(2, target / Math.max(bmp.width, bmp.height));
     const c = document.createElement("canvas");
     c.width = Math.round(bmp.width * scale); c.height = Math.round(bmp.height * scale);
     const ctx = c.getContext("2d");
-    ctx.filter = "grayscale(1) contrast(1.25)";
+    ctx.filter = (invert ? "invert(1) " : "") + "grayscale(1) contrast(1.25)";
     ctx.drawImage(bmp, 0, 0, c.width, c.height);
     return c;
   }
 
-  async function runOcr(file) {
-    const canvas = await prepare(file);
+  async function runOcr(file, invert) {
+    const canvas = await prepare(file, invert);
     const bar = el("progress"); bar.max = 1; bar.value = 0;
     const label = el("div", "", "Đang chuẩn bị bộ đọc chữ (lần đầu cần tải dữ liệu tiếng Việt)...");
+    if (invert) label.textContent = "Đang thử đọc lại với ảnh đảo màu...";
     const box = el("div"); box.append(label, bar);
     result.className = ""; result.replaceChildren(box);
     const { data } = await Tesseract.recognize(canvas, "vie+eng", {
@@ -210,7 +214,7 @@
   function buildQueries(data) {
     const lines = (data.lines || [])
       .map((l, i) => ({ i, text: l.text.replace(/[^\p{L}\p{N}\s]/gu, " ").replace(/\s+/g, " ").trim(), conf: l.confidence }))
-      .filter((l) => l.conf >= 45 && (l.text.match(/\p{L}/gu) || []).length >= 4);
+      .filter((l) => l.conf >= 30 && (l.text.match(/\p{L}/gu) || []).length >= 3);
     if (!lines.length) return [];
     const top = [...lines].sort((a, b) => b.text.length * b.conf - a.text.length * a.conf).slice(0, 4);
     const qs = [];
@@ -241,9 +245,29 @@
     } }));
   }
 
+  let localBooks = null;
+  async function getLocalBooks() {
+    if (localBooks) return localBooks;
+    localBooks = [];
+    try {
+      const j = await fetchJson("/api/books");
+      localBooks = (j.books || []).map((b, i) => ({ id: "l" + i, v: {
+        title: b.title, subtitle: b.subtitle, authors: b.author && !/không rõ/i.test(b.author) ? [b.author] : [],
+        publisher: b.publisher, publishedDate: b.year ? String(b.year) : "",
+        categories: b.category ? [b.category] : [], description: b.description,
+        industryIdentifiers: b.isbn ? [{ identifier: b.isbn }] : [],
+        imageLinks: b.thumbnail ? { thumbnail: b.thumbnail } : undefined,
+        infoLink: b.link, source: "CSDL nội bộ" } }));
+    } catch (_) { /* chạy ngoài Render: bỏ qua */ }
+    return localBooks;
+  }
+
   async function searchBooks(queries, refText, minScore) {
     const found = new Map();
     const errors = [];
+    for (const it of await getLocalBooks()) {
+      if (it.v.title) found.set(it.id, { ...it, score: scoreBook(it.v, refText) });
+    }
     for (const q of queries) {
       let items = [];
       try { items = await queryGoogle(q); }
@@ -277,6 +301,7 @@
     info.append(el("div", "author", (v.authors || []).join(", ") || "(không rõ tác giả)"));
     info.append(el("span", "badge " + (item.score >= 75 ? "" : item.score >= 50 ? "mid" : "low"), "Khớp " + item.score + "%"));
     const isbn = (v.industryIdentifiers || [])[0]?.identifier;
+    if (item.score < 75) info.append(el("div", "meta", "Có thể là cuốn khác cùng tác giả hoặc kết quả gần giống."));
     const meta = [v.publisher, (v.publishedDate || "").slice(0, 4), (v.categories || [])[0], isbn && "ISBN " + isbn].filter(Boolean).join(" · ");
     if (meta) info.append(el("div", "meta", meta));
     if (v.description) info.append(el("div", "desc", v.description.length > 260 ? v.description.slice(0, 260) + "…" : v.description));
@@ -305,13 +330,22 @@
     if (typeof Tesseract === "undefined") { showError("Không tải được bộ đọc chữ. Kiểm tra kết nối mạng rồi tải lại trang."); return; }
     scanBtn.disabled = true; scanBtn.textContent = "⏳ Đang quét...";
     try {
-      const data = await runOcr(current);
-      ocrBox.textContent = data.text.trim() || "(không có văn bản OCR)";
-      const queries = buildQueries(data);
-      if (!queries.length) { showError("Không đọc được chữ nào trên ảnh. Thử ảnh rõ nét, đủ sáng và chụp thẳng bìa."); return; }
+      const min = +$("minScore").value;
+      const d1 = await runOcr(current, false);
+      let text = d1.text, queries = buildQueries(d1);
+      ocrBox.textContent = text.trim() || "(không có văn bản OCR)";
       result.className = ""; result.textContent = "Đang tra cứu sách...";
-      const { list, netError } = await searchBooks(queries, data.text, +$("minScore").value);
-      showResults(list, netError);
+      let res = await searchBooks(queries, text, min);
+      if (!res.list.length) {
+        const d2 = await runOcr(current, true);
+        text = text + "\n" + d2.text;
+        queries = [...new Set([...queries, ...buildQueries(d2)])];
+        ocrBox.textContent = text.trim() || "(không có văn bản OCR)";
+        result.className = ""; result.textContent = "Đang tra cứu sách...";
+        res = await searchBooks(queries, text, min);
+      }
+      if (!queries.length && !res.list.length) { showError("Không đọc được chữ nào trên ảnh. Thử ảnh rõ nét, đủ sáng và chụp thẳng bìa."); return; }
+      showResults(res.list, res.netError);
     } catch (err) {
       showError(err.message || "Không quét được ảnh. Thử lại nhé.");
     } finally {
