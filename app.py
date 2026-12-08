@@ -115,23 +115,41 @@ def local_search(q, limit=12):
 
 # ---------- Tra cứu online ----------
 def _google_books(q, lang=None):
-    """Một lần gọi Google Books. Ném lỗi nếu request thất bại."""
-    params = {"q": q, "maxResults": 10, "printType": "books"}
+    """Tra Google Books và lấy ảnh bìa từ nhiều trường/nguồn có thể có."""
+    params = {"q": q, "maxResults": 20, "printType": "books"}
     if lang:
         params["langRestrict"] = lang
     if BOOKS_KEY:
         params["key"] = BOOKS_KEY
-    r = requests.get("https://www.googleapis.com/books/v1/volumes", params=params, timeout=8)
+    r = requests.get(
+        "https://www.googleapis.com/books/v1/volumes", params=params,
+        timeout=12, headers={"User-Agent": "BookCoverOCR/1.0"}
+    )
     r.raise_for_status()
     out = []
     for item in r.json().get("items", []):
         v = item.get("volumeInfo", {})
-        out.append({"title": v.get("title", ""), "author": ", ".join(v.get("authors", [])),
-                    "category": " · ".join(x for x in (v.get("publisher"), v.get("publishedDate", "")[:4]) if x),
-                    "link": v.get("infoLink", ""),
-                    "image": v.get("imageLinks", {}).get("thumbnail", "").replace("http://", "https://")})
+        images = v.get("imageLinks", {}) or {}
+        image = (images.get("extraLarge") or images.get("large") or
+                 images.get("medium") or images.get("thumbnail") or
+                 images.get("smallThumbnail") or "")
+        image = image.replace("http://", "https://") if image else ""
+        identifiers = v.get("industryIdentifiers", []) or []
+        isbn = next((x.get("identifier") for x in identifiers
+                     if x.get("type") in ("ISBN_13", "ISBN_10") and x.get("identifier")), "")
+        if not image and isbn:
+            image = "https://covers.openlibrary.org/b/isbn/" + quote_plus(isbn) + "-M.jpg"
+        if not image and item.get("id"):
+            image = ("https://books.google.com/books/content?id=" + quote_plus(item["id"])
+                     + "&printsec=frontcover&img=1&zoom=2&source=gbs_api")
+        out.append({
+            "title": v.get("title", ""),
+            "author": ", ".join(v.get("authors", [])),
+            "category": " · ".join(x for x in (v.get("publisher"), str(v.get("publishedDate", ""))[:4]) if x),
+            "link": v.get("infoLink", ""),
+            "image": image
+        })
     return out
-
 
 def _open_library(q):
     r = requests.get("https://openlibrary.org/search.json", timeout=8,
@@ -145,32 +163,27 @@ def _open_library(q):
 
 
 def search_online(query, title="", author=""):
-    """Tìm trên Google Books và Open Library bằng nhiều biến thể, gộp kết quả."""
+    """Tìm nhiều biến thể trên Google Books + Open Library và ưu tiên bản ghi có ảnh."""
     base = (title or query or "").strip()
     if not base:
         return []
-
-    # Tên gốc / tên thường gặp của một số sách có nhiều bản dịch.
     aliases = {
         "tra hoa nu": [
-            "La Dame aux camelias",
-            "La Dame aux camellias Alexandre Dumas",
+            "La Dame aux camélias",
+            "La Dame aux camelias Alexandre Dumas fils",
             "The Lady of the Camellias Alexandre Dumas",
+            "Camille Alexandre Dumas fils",
         ],
     }
-
     variants = [
         f'intitle:"{base}"' + (f' inauthor:"{author}"' if author else ""),
-        f'"{base}"',
-        f"{base} {author}".strip(),
-        base,
+        f'"{base}"', f"{base} {author}".strip(), base,
     ]
     normalized = plain(base)
     for alias_key, alias_queries in aliases.items():
         if alias_key in normalized:
             variants.extend(alias_queries)
-    variants = list(dict.fromkeys(q.strip() for q in variants if q and q.strip()))
-
+    variants = list(dict.fromkeys(x.strip() for x in variants if x and x.strip()))
     found = {}
 
     def add_books(items):
@@ -181,15 +194,12 @@ def search_online(query, title="", author=""):
             key = plain(name)
             if not key:
                 continue
-            old = found.get(key, {})
-            # Giữ thông tin ảnh/link tốt hơn nếu một nguồn trả dữ liệu thiếu.
-            merged = {**book, **{k: v for k, v in old.items() if v}}
-            for field in ("author", "category", "link", "image"):
-                if not merged.get(field):
-                    merged[field] = book.get(field, "")
+            merged = dict(found.get(key, {}))
+            for field, value in book.items():
+                if value and (not merged.get(field) or field == "image"):
+                    merged[field] = value
             found[key] = merged
 
-    # Google Books: thử tiếng Việt trước, sau đó tìm không giới hạn ngôn ngữ.
     for lang in ("vi", None):
         for q in variants:
             try:
@@ -199,8 +209,6 @@ def search_online(query, title="", author=""):
                 print("Google Books lỗi:", type(e).__name__,
                       getattr(response, "status_code", ""),
                       (getattr(response, "text", "") or str(e))[:300])
-
-    # Open Library cũng được tìm độc lập, không chờ Google Books rỗng.
     for q in variants:
         clean_q = q.replace('intitle:"', "").replace('inauthor:"', "").replace('"', "")
         try:
@@ -208,20 +216,13 @@ def search_online(query, title="", author=""):
         except Exception as e:
             print("Open Library lỗi:", type(e).__name__, str(e)[:300])
 
-    # Ưu tiên kết quả có tên gần với truy vấn; giới hạn số kết quả để giao diện gọn.
     key = plain(base)
-    ranked = sorted(
-        found.values(),
-        key=lambda b: (
-            -max(
-                fuzz.token_set_ratio(key, plain(b.get("title", ""))),
-                fuzz.token_set_ratio(key, plain(b.get("title", "") + " " + b.get("author", ""))) * 0.9,
-            ),
-            b.get("title", "").lower(),
-        ),
-    )
-    return ranked[:20]
-
+    ranked = sorted(found.values(), key=lambda b: (
+        -max(fuzz.token_set_ratio(key, plain(b.get("title", ""))),
+             fuzz.token_set_ratio(key, plain(b.get("title", "") + " " + b.get("author", ""))) * 0.9),
+        not bool(b.get("image")), b.get("title", "").lower()
+    ))
+    return ranked[:30]
 
 # ---------- Hiển thị ----------
 def show(heading, items=(), tone="info"):
@@ -231,8 +232,12 @@ def show(heading, items=(), tone="info"):
         link = b.get("link") or "https://www.google.com/search?tbm=bks&q=" + quote_plus(
             f'{b.get("title", "")} {b.get("author", "")}')
         site = "Open Library" if "openlibrary.org" in link else "Google Books"
-        pic = (f'<img src="{e(b["image"])}" alt="">' if b.get("image") else
-               f'<div class="noimg c{len(str(b.get("title"))) % 4}"><span>{e(b.get("title"))}</span></div>')
+        pic = (
+            f'<img src="{e(b["image"])}" alt="Ảnh bìa sách" loading="lazy" '
+            f'onerror="this.onerror=null;this.style.display=\'none\';">'
+            if b.get("image") else
+            f'<div class="noimg c{len(str(b.get("title"))) % 4}"><span>{e(b.get("title"))}</span></div>'
+        )
         match = f'<span class="pct">{b["match"]:.0f}% khớp</span>' if b.get("match") else ""
         cards += (f'<div class="card">{pic}<div><div class="ttl">{e(b.get("title"))}</div>'
                   f'<div>👤 {e(b.get("author") or "(không rõ)")}</div><div class="meta">{e(b.get("category"))}</div>'
