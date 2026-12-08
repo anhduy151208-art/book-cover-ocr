@@ -1,25 +1,20 @@
 """Tìm sách từ ảnh bìa: Tesseract + underthesea -> books.json -> AI Gemini (nếu cần) -> tra online."""
-import html, json, os, re, sys, traceback, time, unicodedata, threading, random, io
+import base64, html, io, json, os, re, sys, traceback, time, unicodedata
 from urllib.parse import quote_plus
-from functools import lru_cache
-from concurrent.futures import ThreadPoolExecutor
 
 import gradio as gr
 import pytesseract
 import requests
 from PIL import Image, ImageOps
 from rapidfuzz import fuzz
+from underthesea import chunk
 
 sys.stdout.reconfigure(line_buffering=True)  # in log ra ngay trên Render
 os.environ["OMP_THREAD_LIMIT"] = "1"  # Tesseract chạy nhanh hơn trên máy ít CPU
-BOOKS_KEY = os.environ.get("GOOGLE_BOOKS_API_KEY")
-GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
+GEMINI_KEY = os.environ.get("GEMINI_API_KEY")
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
-# Circuit breaker: khi Google Books trả 429, tạm ngừng gọi để tránh bị khóa lâu hơn.
-_GOOGLE_PAUSE_UNTIL = 0.0
-_GOOGLE_LOCK = threading.Lock()
-_GOOGLE_COOLDOWN_SECONDS = int(os.environ.get("GOOGLE_BOOKS_COOLDOWN", "600"))
-GEMINI_NOTE = "Gemini chưa được cấu hình; ứng dụng dùng Tesseract OCR."
+BOOKS_KEY = os.environ.get("GOOGLE_BOOKS_API_KEY")
+GEMINI_NOTE = ""  # trạng thái lần gọi Gemini gần nhất, hiện trong ô "Chữ đọc được"
 
 
 def plain(s):
@@ -30,148 +25,76 @@ def plain(s):
 
 
 def load_books():
-    """Chỉ đọc dữ liệu cục bộ; không import lại module app gây tải chậm/đệ quy."""
-    try:
-        with open("books.json", encoding="utf-8") as f:
-            books = json.load(f)
-        if not isinstance(books, list):
-            print("books.json không có dạng danh sách.")
-            return []
-    except FileNotFoundError:
-        print("Không tìm thấy books.json; tiếp tục chạy với danh sách rỗng.")
-        return []
-    except Exception as exc:
-        print("Không đọc được books.json:", str(exc)[:200])
-        return []
+    with open("books.json", encoding="utf-8") as f:
+        books = json.load(f)
+    try:  # 12 sách mẫu trong file cũ của nhóm (nếu còn)
+        import book_cover_ocr
+        books += book_cover_ocr.load_books()
+    except Exception as e:
+        print("Không nạp được sách mẫu:", e)
+    return list({plain(b["title"]): b for b in books}.values())
 
-    unique = {}
-    for book in books:
-        if isinstance(book, dict) and book.get("title"):
-            unique[plain(book["title"])] = book
-    return list(unique.values())
 
 BOOKS = load_books()
 
 
 # ---------- Đọc bìa ----------
 def read_tesseract(img):
-    """OCR gọn: một lượt chính, tối đa một lượt dự phòng khi chữ quá ít."""
-    if img is None:
-        return
-
-    im = ImageOps.exif_transpose(img).convert("RGB")
-    im.thumbnail((1400, 1400), Image.Resampling.LANCZOS)
-
-    # Chỉ phóng to ảnh nhỏ vừa phải; tránh ảnh 1800px quá nặng trên Render.
-    if im.width < 900:
-        h = max(1, int(im.height * 900 / max(1, im.width)))
-        im = im.resize((900, h), Image.Resampling.BILINEAR)
-
-    gray = ImageOps.grayscale(im)
-    gray = ImageOps.autocontrast(gray)
-    config = "--oem 1 --psm 11 -c preserve_interword_spaces=1"
-
-    text = ""
-    try:
-        text = pytesseract.image_to_string(
-            gray, lang="vie+eng", config=config, timeout=7
-        ).strip()
-    except Exception as exc:
-        print("OCR lượt chính:", str(exc)[:180])
-        # Chỉ fallback sang tiếng Anh khi bộ dữ liệu vie+eng không cài.
-        try:
-            text = pytesseract.image_to_string(
-                gray, lang="eng", config=config, timeout=5
-            ).strip()
-        except Exception as fallback_exc:
-            print("OCR fallback:", str(fallback_exc)[:180])
-
-    if len(plain(text)) < 8:
-        try:
-            # Một lượt thứ hai chỉ chạy khi kết quả đầu tiên gần như trống.
-            retry = pytesseract.image_to_string(
-                gray, lang="vie+eng",
-                config="--oem 1 --psm 6", timeout=5
-            ).strip()
-            if len(plain(retry)) > len(plain(text)):
-                text = retry
-        except Exception as exc:
-            print("OCR lượt dự phòng:", str(exc)[:180])
-
-    if text:
-        yield text
+    """Đọc từng lượt và trả chữ cộng dồn, để dừng sớm khi đã tìm ra sách."""
+    g = ImageOps.autocontrast(img.convert("L"), cutoff=1)
+    g = g.resize((900, int(g.height * 900 / g.width)))
+    lines = []
+    for im, psm in ((g, 3), (g, 11), (ImageOps.invert(g), 11)):
+        text = pytesseract.image_to_string(im, lang="vie", config=f"--psm {psm}", timeout=20)
+        lines += [l.strip() for l in text.splitlines() if len(plain(l)) >= 3]
+        yield "\n".join(dict.fromkeys(lines))
 
 
 def keywords(text):
-    """Lấy vài dòng có chữ làm từ khóa, không nạp mô hình NLP nặng."""
-    lines = []
-    for line in (text or "").splitlines():
-        line = re.sub(r"[^0-9A-Za-zÀ-ỹĐđ ]+", " ", line)
-        line = re.sub(r"\\s+", " ", line).strip()
-        if len(plain(line)) >= 4 and line not in lines:
-            lines.append(line)
-    return lines[:8]
-
-def read_gemini(img, ocr_text=""):
-    """Gemini đọc bổ trợ khi Tesseract không đủ rõ; không thay thế OCR chính."""
-    global GEMINI_NOTE
-    if not GEMINI_API_KEY:
-        GEMINI_NOTE = "Gemini chưa bật: thiếu biến môi trường GEMINI_API_KEY; đang dùng Tesseract."
-        return "", ""
-
     try:
-        # Thu nhỏ ảnh trước khi gửi để giảm thời gian và dung lượng request.
-        im = ImageOps.exif_transpose(img).convert("RGB")
-        im.thumbnail((1100, 1100), Image.Resampling.LANCZOS)
-        buffer = io.BytesIO()
-        im.save(buffer, format="JPEG", quality=82, optimize=True)
-        image_b64 = __import__("base64").b64encode(buffer.getvalue()).decode("ascii")
+        found = [w for w, _, tag in chunk(text.replace("\n", " . ")) if tag == "B-NP" and len(w) > 3]
+    except Exception:
+        traceback.print_exc()
+        found = []
+    return list(dict.fromkeys(found))[:8]
 
-        prompt = (
-            "Bạn là hệ thống nhận diện bìa sách. Hãy đọc chữ nhìn thấy trên ảnh bìa, "
-            "ưu tiên xác định CHÍNH XÁC tên sách và tác giả. Không đoán nếu không đủ căn cứ. "
-            "Kết quả OCR sơ bộ từ Tesseract (có thể sai): " + (ocr_text[:1200] or "(không đọc được)") + "\n"
-            "Chỉ trả về JSON đúng định dạng: {\"title\":\"tên sách hoặc chuỗi rỗng\","
-            "\"author\":\"tác giả hoặc chuỗi rỗng\","
-            "\"visible_text\":\"các chữ quan trọng đọc được\"}."
-        )
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
-        response = requests.post(
-            url, params={"key": GEMINI_API_KEY},
-            json={"contents": [{"parts": [
+
+def read_gemini(img):
+    """Trả về (tên sách, tác giả); ('', '') nếu không có key hoặc lỗi."""
+    global GEMINI_NOTE
+    GEMINI_NOTE = ""
+    if not GEMINI_KEY:
+        GEMINI_NOTE = "chưa có GEMINI_API_KEY"
+        return "", ""
+    small = img.convert("RGB")
+    small.thumbnail((1200, 1200))
+    buf = io.BytesIO()
+    small.save(buf, "JPEG", quality=90)
+    prompt = ('Trong ảnh có thể có nhiều sách. Hãy đọc cuốn sách nằm ở giữa hoặc nổi bật nhất. '
+              'Trả về JSON {"title": "...", "author": "..."} đúng chữ in trên bìa (giữ nguyên dấu tiếng Việt). '
+              "Chỉ để chuỗi rỗng khi thật sự không thấy chữ nào trên bìa.")
+    body = {"contents": [{"parts": [
                 {"text": prompt},
-                {"inline_data": {"mime_type": "image/jpeg", "data": image_b64}}
-            ]}], "generationConfig": {"temperature": 0.1, "maxOutputTokens": 180}},
-            timeout=(3, 12)
-        )
-        if response.status_code == 429:
-            GEMINI_NOTE = "Gemini đang chạm giới hạn lượt gọi; kết quả dùng Tesseract."
-            print("Gemini 429: tạm bỏ qua lượt hỗ trợ OCR này.")
+                {"inline_data": {"mime_type": "image/jpeg", "data": base64.b64encode(buf.getvalue()).decode()}}]}],
+            "generationConfig": {"responseMimeType": "application/json"}}
+    try:
+        r = requests.post(f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent",
+                          headers={"x-goog-api-key": GEMINI_KEY}, json=body, timeout=40)
+        if not r.ok:
+            GEMINI_NOTE = f"lỗi {r.status_code} (model: {GEMINI_MODEL}): {r.text[:300]}"
+            print("Gemini", GEMINI_NOTE)
             return "", ""
-        response.raise_for_status()
-        data = response.json()
-        candidates = data.get("candidates") or []
-        parts = (candidates[0].get("content", {}).get("parts", []) if candidates else [])
-        answer = "\n".join(part.get("text", "") for part in parts if part.get("text"))
-        answer = re.sub(r"^```(?:json)?\s*|\s*```$", "", answer.strip(), flags=re.I)
-        parsed = json.loads(answer)
-        title = str(parsed.get("title") or "").strip()
-        author = str(parsed.get("author") or "").strip()
-        # Tránh dùng câu trả lời chung chung như tên sách do mô hình tự suy đoán.
-        if len(plain(title)) < 2:
-            title = ""
-        GEMINI_NOTE = f"Gemini hỗ trợ đọc bìa bằng {GEMINI_MODEL}."
-        return title, author
-    except requests.Timeout:
-        GEMINI_NOTE = "Gemini phản hồi chậm; đang giữ kết quả Tesseract."
-        print("Gemini OCR timeout.")
-    except requests.RequestException as exc:
-        GEMINI_NOTE = "Gemini lỗi kết nối; đang giữ kết quả Tesseract."
-        print("Gemini OCR request lỗi:", str(exc)[:220])
-    except (ValueError, KeyError, TypeError, IndexError) as exc:
-        GEMINI_NOTE = "Gemini không trả được tên sách rõ ràng; đang dùng Tesseract."
-        print("Gemini OCR parse lỗi:", str(exc)[:220])
-    return "", ""
+        raw = r.json()["candidates"][0]["content"]["parts"][0]["text"]
+        GEMINI_NOTE = f"trả về {raw[:200]}"
+        print("Gemini", GEMINI_NOTE)
+        data = json.loads(raw)
+        if isinstance(data, list):  # đôi khi model trả về danh sách
+            data = data[0] if data else {}
+        return str(data.get("title") or ""), str(data.get("author") or "")
+    except Exception as e:
+        GEMINI_NOTE = f"lỗi {type(e).__name__}: {e}"
+        print("Gemini", GEMINI_NOTE)
+        return "", ""
 
 
 # ---------- Tìm sách ----------
@@ -225,179 +148,70 @@ def local_search(q, limit=12):
 
 # ---------- Tra cứu online ----------
 def _google_books(q, lang=None):
-    """Google Books có kiểm soát 429; trả [] thay vì làm hỏng toàn bộ tra cứu."""
-    global _GOOGLE_PAUSE_UNTIL
-    with _GOOGLE_LOCK:
-        if time.time() < _GOOGLE_PAUSE_UNTIL:
-            return []
-
-    params = {"q": q, "maxResults": 30, "printType": "books"}
+    """Một lần gọi Google Books. Ném lỗi nếu request thất bại."""
+    params = {"q": q, "maxResults": 10, "printType": "books"}
     if lang:
         params["langRestrict"] = lang
     if BOOKS_KEY:
         params["key"] = BOOKS_KEY
-    try:
-        response = requests.get(
-            "https://www.googleapis.com/books/v1/volumes",
-            params=params, timeout=(2.5, 7),
-            headers={"User-Agent": "BookCoverOCR/1.1"}
-        )
-        if response.status_code == 429:
-            retry_after = response.headers.get("Retry-After", "")
-            try:
-                cooldown = max(_GOOGLE_COOLDOWN_SECONDS, int(retry_after))
-            except (TypeError, ValueError):
-                cooldown = _GOOGLE_COOLDOWN_SECONDS
-            with _GOOGLE_LOCK:
-                _GOOGLE_PAUSE_UNTIL = max(_GOOGLE_PAUSE_UNTIL, time.time() + cooldown)
-            print(f"Google Books giới hạn 429; tạm nghỉ {cooldown}s. Chuyển sang Open Library.")
-            return []
-        response.raise_for_status()
-        data = response.json()
-    except requests.RequestException as exc:
-        print(f"Google Books lỗi [{q}]: {type(exc).__name__}: {str(exc)[:180]}")
-        return []
-    except (ValueError, json.JSONDecodeError) as exc:
-        print(f"Google Books JSON lỗi: {str(exc)[:160]}")
-        return []
-
+    r = requests.get("https://www.googleapis.com/books/v1/volumes", params=params, timeout=8)
+    r.raise_for_status()
     out = []
-    for item in data.get("items", []):
-        info = item.get("volumeInfo", {}) or {}
-        images = info.get("imageLinks", {}) or {}
-        image = (images.get("extraLarge") or images.get("large") or
-                 images.get("medium") or images.get("thumbnail") or
-                 images.get("smallThumbnail") or "")
-        if image:
-            image = image.replace("http://", "https://")
-        identifiers = info.get("industryIdentifiers", []) or []
-        isbn = next((x.get("identifier") for x in identifiers
-                     if x.get("type") in ("ISBN_13", "ISBN_10") and x.get("identifier")), "")
-        if not image and isbn:
-            image = f"https://covers.openlibrary.org/b/isbn/{quote_plus(isbn)}-M.jpg"
-        if not image and item.get("id"):
-            image = ("https://books.google.com/books/content?id=" + quote_plus(item["id"])
-                     + "&printsec=frontcover&img=1&zoom=2&source=gbs_api")
-        out.append({
-            "title": info.get("title", ""),
-            "author": ", ".join(info.get("authors", [])),
-            "category": " · ".join(x for x in (
-                info.get("publisher"), str(info.get("publishedDate", ""))[:4]
-            ) if x),
-            "link": info.get("infoLink", ""),
-            "image": image,
-        })
+    for item in r.json().get("items", []):
+        v = item.get("volumeInfo", {})
+        out.append({"title": v.get("title", ""), "author": ", ".join(v.get("authors", [])),
+                    "category": " · ".join(x for x in (v.get("publisher"), v.get("publishedDate", "")[:4]) if x),
+                    "link": v.get("infoLink", ""),
+                    "image": v.get("imageLinks", {}).get("thumbnail", "").replace("http://", "https://")})
     return out
 
 
 def _open_library(q):
-    try:
-        response = requests.get(
-            "https://openlibrary.org/search.json",
-            params={"q": q, "limit": 20,
-                    "fields": "key,title,author_name,cover_i,first_publish_year,isbn"},
-            timeout=(2.5, 7), headers={"User-Agent": "BookCoverOCR/1.1"}
-        )
-    except requests.RequestException as exc:
-        print(f"Open Library lỗi [{q}]: {type(exc).__name__}: {str(exc)[:180]}")
-        return []
-    if response.status_code == 429:
-        print("Open Library giới hạn 429; bỏ qua nguồn này ở lượt hiện tại.")
-        return []
-    response.raise_for_status()
-    out = []
-    for doc in response.json().get("docs", []):
-        cover = doc.get("cover_i")
-        isbn = (doc.get("isbn") or [None])[0]
-        image = (f"https://covers.openlibrary.org/b/id/{cover}-L.jpg" if cover else
-                 f"https://covers.openlibrary.org/b/isbn/{isbn}-L.jpg" if isbn else "")
-        out.append({
-            "title": doc.get("title", ""),
-            "author": ", ".join((doc.get("author_name") or [])[:3]),
-            "category": " · ".join(x for x in (
-                "Open Library", str(doc.get("first_publish_year") or "")
-            ) if x),
-            "link": "https://openlibrary.org" + doc["key"] if doc.get("key") else "",
-            "image": image,
-        })
-    return out
-
-
-@lru_cache(maxsize=256)
-def _search_online_cached(query):
-    """Tìm nhiều biến thể trên hai nguồn song song; cache theo từ khóa gốc."""
-    base = (query or "").strip()
-    if not base:
-        return ()
-
-    normalized = plain(base)
-    google_queries = [base, f'intitle:"{base}"']
-    open_queries = [base]
-
-    # Tên dịch và tên nguyên tác: luôn giữ cả truy vấn tiếng Việt, không thay thế nó.
-    aliases = {
-        "tra hoa nu": [
-            "La Dame aux camélias Alexandre Dumas fils",
-            'intitle:"La Dame aux camélias"',
-            "The Lady of the Camellias Alexandre Dumas",
-            "Camille Alexandre Dumas fils",
-        ],
-        "dame aux camelias": ["Trà hoa nữ Alexandre Dumas", "The Lady of the Camellias"],
-    }
-    for alias_key, values in aliases.items():
-        if alias_key in normalized:
-            google_queries.extend(values[:3])
-            open_queries.extend(values[:2])
-            break
-
-    # Một yêu cầu Google Books cho mỗi lượt tìm (maxResults cao); Open Library chạy song song.
-    # Nếu Google bị 429, circuit breaker tự bỏ qua trong thời gian cooldown.
-    jobs = []
-    google_query = base
-    if len(google_query) > 180:
-        google_query = google_query[:180].rsplit(" ", 1)[0]
-    with ThreadPoolExecutor(max_workers=3) as pool:
-        jobs.append(("Google Books", google_query, pool.submit(_google_books, google_query)))
-        for q in dict.fromkeys(open_queries):
-            jobs.append(("Open Library", q, pool.submit(_open_library, q)))
-
-        found = {}
-        for source, q, future in jobs:
-            try:
-                books = future.result()
-            except Exception as exc:
-                print(f"{source} lỗi [{q}]: {type(exc).__name__}: {str(exc)[:180]}")
-                continue
-            for book in books or []:
-                title = (book.get("title") or "").strip()
-                if not title:
-                    continue
-                key = plain(title) + "|" + plain(book.get("author", ""))
-                previous = found.get(key, {})
-                merged = dict(previous)
-                for field, value in book.items():
-                    if value and (not merged.get(field) or (field == "image" and value)):
-                        merged[field] = value
-                found[key] = merged
-
-    # Xếp hạng theo tiêu đề trước, tác giả sau; ưu tiên kết quả có ảnh khi điểm ngang nhau.
-    ranked = sorted(found.values(), key=lambda b: (
-        -max(fuzz.token_set_ratio(normalized, plain(b.get("title", ""))),
-             0.82 * fuzz.token_set_ratio(normalized,
-                 plain(b.get("title", "") + " " + b.get("author", "")))),
-        not bool(b.get("image")), b.get("title", "").lower()
-    ))
-    return tuple(ranked[:40])
+    r = requests.get("https://openlibrary.org/search.json", timeout=8,
+                     params={"q": q, "limit": 10, "fields": "key,title,author_name,cover_i,first_publish_year"})
+    r.raise_for_status()
+    return [{"title": d.get("title", ""), "author": ", ".join(d.get("author_name", [])[:3]),
+             "category": " · ".join(x for x in ("Open Library", str(d.get("first_publish_year") or "")) if x),
+             "link": "https://openlibrary.org" + d["key"] if d.get("key") else "",
+             "image": f"https://covers.openlibrary.org/b/id/{d['cover_i']}-M.jpg" if d.get("cover_i") else ""}
+            for d in r.json().get("docs", [])]
 
 
 def search_online(query, title="", author=""):
-    # Không bỏ mất tên gốc OCR; tác giả chỉ được dùng bổ sung nếu có.
-    base = (title or query or "").strip()
-    if not base:
-        return []
-    if author and plain(author) not in plain(base):
-        base = f"{base} {author}".strip()
-    return [dict(book) for book in _search_online_cached(base)]
+    """Thử nhiều cách tìm trên Google Books (ưu tiên sách tiếng Việt), rồi mới dùng Open Library."""
+    if title:
+        variants = [f'intitle:"{title}"' + (f' inauthor:"{author}"' if author else ""),
+                    f"{title} {author}".strip(),
+                    title]
+    else:
+        variants = [query]
+    variants = list(dict.fromkeys(v for v in variants if v.strip()))
+
+    out = []
+    for q in variants:
+        for lang in ("vi", None):  # tiếng Việt trước, rồi mọi ngôn ngữ
+            try:
+                out = _google_books(q, lang)
+            except Exception as e:
+                print("Google Books lỗi:", type(e).__name__, getattr(getattr(e, "response", None), "status_code", ""))
+                out = []
+            if out:
+                break
+        if out:
+            break
+
+    if not out:
+        for q in variants:
+            q = q.replace('intitle:"', "").replace('inauthor:"', "").replace('"', "")
+            try:
+                out = _open_library(q)
+            except Exception as e:
+                print("Open Library lỗi:", e)
+                out = []
+            if out:
+                break
+    return out
+
 
 # ---------- Hiển thị ----------
 def show(heading, items=(), tone="info"):
@@ -407,12 +221,8 @@ def show(heading, items=(), tone="info"):
         link = b.get("link") or "https://www.google.com/search?tbm=bks&q=" + quote_plus(
             f'{b.get("title", "")} {b.get("author", "")}')
         site = "Open Library" if "openlibrary.org" in link else "Google Books"
-        pic = (
-            f'<img src="{e(b["image"])}" alt="Ảnh bìa sách" loading="lazy" '
-            f'onerror="this.onerror=null;this.style.display=\'none\';">'
-            if b.get("image") else
-            f'<div class="noimg c{len(str(b.get("title"))) % 4}"><span>{e(b.get("title"))}</span></div>'
-        )
+        pic = (f'<img src="{e(b["image"])}" alt="">' if b.get("image") else
+               f'<div class="noimg c{len(str(b.get("title"))) % 4}"><span>{e(b.get("title"))}</span></div>')
         match = f'<span class="pct">{b["match"]:.0f}% khớp</span>' if b.get("match") else ""
         cards += (f'<div class="card">{pic}<div><div class="ttl">{e(b.get("title"))}</div>'
                   f'<div>👤 {e(b.get("author") or "(không rõ)")}</div><div class="meta">{e(b.get("category"))}</div>'
@@ -424,21 +234,17 @@ def scan(img):
     if img is None:
         return show("Hãy tải ảnh bìa sách lên."), ""
     img = ImageOps.exif_transpose(img)
+    title, author = read_gemini(img)
     text = ""
-    try:
-        for text in read_tesseract(img):
-            found = match_local(text)
-            if found and found[0][0] >= 88:
-                break  # OCR đủ chắc thì không gọi Gemini, tiết kiệm thời gian/API.
-    except Exception:
-        traceback.print_exc()
-
-    # Chỉ gọi Gemini khi OCR ngắn hoặc không khớp tốt với sách trong dữ liệu cục bộ.
-    local_probe = match_local(text)
-    needs_gemini = (len(plain(text)) < 14 or not local_probe or local_probe[0][0] < 82)
-    title, author = read_gemini(img, text) if needs_gemini else ("", "")
-    if not needs_gemini:
-        GEMINI_NOTE = "Tesseract đọc đủ rõ; bỏ qua Gemini để tăng tốc."
+    if not title:
+        start = time.time()
+        try:
+            for text in read_tesseract(img):
+                found = match_local(text)
+                if (found and found[0][0] >= 85) or time.time() - start > 15:
+                    break  # đã tìm ra, hoặc quá lâu thì dừng
+        except Exception:
+            traceback.print_exc()
     clean = cover_text(text)
     local = match_local(text)
     if title:
@@ -462,27 +268,15 @@ def scan(img):
         results[key] = {**online, **b, "match": max(sc, online.get("match", 0))}
     ranked = sorted(results.values(), key=lambda b: (-b["match"], -len(b["title"])))[:3]
 
-    note = f"[OCR] {GEMINI_NOTE}\n\n" + (f"AI đọc: {title} - {author}" if title else f"Từ khóa: {', '.join(keywords(text))}\n\n{text}")
+    note = f"[Gemini] {GEMINI_NOTE}\n\n" + (f"AI đọc: {title} - {author}" if title else f"Từ khóa: {', '.join(keywords(text))}\n\n{text}")
     if ranked and ranked[0]["match"] >= 85:
         return show("✅ Khớp với tên sách trên bìa", ranked, "good"), note
     if ranked:
         return show("🤔 Có thể là một trong các cuốn sau", ranked, "maybe"), note
     if title:
         return show("🤖 AI đọc từ bìa, chưa xác minh được", [{"title": title, "author": author}], "maybe"), note
-    tip = "OCR chưa đọc rõ chữ trên bìa. Bạn có thể tìm theo chữ đọc được hoặc nhập tên sách ở ô bên dưới."
-    if clean.strip():
-        encoded = quote_plus(clean[:120])
-        fallback = [
-            {"title": "Tìm phần chữ OCR đọc được trên Google Books",
-             "author": clean[:180],
-             "category": "Kết quả tìm kiếm dự phòng",
-             "link": f"https://www.google.com/search?tbm=bks&q={encoded}"},
-            {"title": "Tìm phần chữ OCR đọc được trên Open Library",
-             "author": clean[:180],
-             "category": "Kết quả tìm kiếm dự phòng",
-             "link": f"https://openlibrary.org/search?q={encoded}"}
-        ]
-        return show(f"⚠️ Chưa xác định chắc tên sách. {tip}", fallback, "maybe"), note
+    tip = ("Chụp thẳng, đủ sáng, hoặc gõ tên sách vào ô bên dưới." if GEMINI_KEY else
+           "AI đang tắt nên chưa đọc được chữ viết tay hay chữ kiểu. Hãy gõ tên sách vào ô bên dưới.")
     return show(f"❓ Chưa nhận ra. {tip}", tone="bad"), note
 
 
@@ -503,33 +297,10 @@ def search(q):
         sc = fuzz.token_set_ratio(key, plain(f'{b["title"]} {b.get("author", "")}'))
         k = plain(b["title"])
         have = results.get(k, {})
-        merged = dict(b)
-        merged.update({field: value for field, value in have.items() if value not in (None, "")})
-        if b.get("image") and not merged.get("image"):
-            merged["image"] = b["image"]
-        if b.get("link") and not merged.get("link"):
-            merged["link"] = b["link"]
-        results[k] = {**merged, "match": max(sc, have.get("match", 0))}
+        results[k] = {**b, **have, "match": max(sc, have.get("match", 0))}
     items = sorted(results.values(), key=lambda b: (-b["match"], b["title"]))[:12]
     if not items:
-        # API có thể tạm thời không trả kết quả hoặc bị giới hạn truy cập.
-        # Vẫn cung cấp liên kết tìm kiếm trực tiếp để người dùng không bị cụt luồng.
-        encoded = quote_plus(q)
-        fallback = [
-            {"title": f'Tìm "{q}" trên Google Books',
-             "author": "Mở trang kết quả tìm kiếm sách",
-             "category": "Tìm kiếm trực tiếp",
-             "link": f"https://books.google.com/books?q={encoded}"},
-            {"title": f'Tìm "{q}" trên Google Books (web)',
-             "author": "Mở kết quả tìm kiếm",
-             "category": "Tìm kiếm trực tiếp",
-             "link": f"https://www.google.com/search?tbm=bks&q={encoded}"},
-            {"title": f'Tìm "{q}" trên Open Library',
-             "author": "Mở kết quả tìm kiếm",
-             "category": "Tìm kiếm trực tiếp",
-             "link": f"https://openlibrary.org/search?q={encoded}"}
-        ]
-        return show("⚠️ API chưa trả kết quả. Bạn vẫn có thể mở các nguồn tìm sách sau:", fallback, "maybe")
+        return show("❓ Không tìm thấy. Thử gõ ít từ hơn, hoặc chỉ gõ tên tác giả.", tone="bad")
     return show(f"📚 {len(items)} kết quả", items, "good")
 
 
@@ -578,7 +349,7 @@ def hide_clear():
 with gr.Blocks(title="Tìm sách", css=CSS, theme=THEME, head=HEAD) as demo:
     gr.HTML(f'<div class="hero"><h1>📚 Tìm sách từ ảnh bìa</h1><p>Chụp bìa sách để tra cứu trên Google Books</p>'
             f'<span class="pill">{len(BOOKS)} sách có sẵn</span>'
-            f'<span class="pill">Đọc bìa: Tesseract + Gemini hỗ trợ</span></div>')
+            f'<span class="pill">AI đọc bìa: {"bật" if GEMINI_KEY else "tắt"}</span></div>')
     with gr.Tab("📷 Quét bìa"):
         with gr.Row(equal_height=False):
             with gr.Column(scale=2):
