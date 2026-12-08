@@ -1397,5 +1397,82 @@
       "10 bước để có cuộc sống trọn vẹn",
       "dale carnegie"
     ]
+  },
+  {
+    "id": "BK217",
+    "title": "Đắc Nhân Tâm",
+    "subtitle": "",
+    "author": "Dale Carnegie",
+    "category": "Kỹ năng sống",
+    "keywords": [
+      "đắc nhân tâm",
+      "dale carnegie"
+    ]
+  },
+  {
+    "id": "BK218",
+    "title": "Nhà Giả Kim",
+    "subtitle": "",
+    "author": "Paulo Coelho",
+    "category": "Văn học nước ngoài",
+    "keywords": [
+      "nhà giả kim",
+      "paulo coelho"
+    ]
+  },
+  {
+    "id": "BK219",
+    "title": "Mắt Biếc",
+    "subtitle": "",
+    "author": "Nguyễn Nhật Ánh",
+    "category": "Văn học Việt Nam",
+    "keywords": [
+      "mắt biếc",
+      "nguyễn nhật ánh"
+    ]
+  },
+  {
+    "id": "BK220",
+    "title": "Tôi Thấy Hoa Vàng Trên Cỏ Xanh",
+    "subtitle": "",
+    "author": "Nguyễn Nhật Ánh",
+    "category": "Văn học Việt Nam",
+    "keywords": [
+      "tôi thấy hoa vàng trên cỏ xanh",
+      "nguyễn nhật ánh"
+    ]
+  },
+  {
+    "id": "BK221",
+    "title": "Dế Mèn Phiêu Lưu Ký",
+    "subtitle": "",
+    "author": "Tô Hoài",
+    "category": "Văn học Việt Nam",
+    "keywords": [
+      "dế mèn phiêu lưu ký",
+      "tô hoài"
+    ]
+  },
+  {
+    "id": "BK222",
+    "title": "Tuổi Trẻ Đáng Giá Bao Nhiêu",
+    "subtitle": "",
+    "author": "Rosie Nguyễn",
+    "category": "Kỹ năng sống",
+    "keywords": [
+      "tuổi trẻ đáng giá bao nhiêu",
+      "rosie nguyễn"
+    ]
+  },
+  {
+    "id": "BK223",
+    "title": "Cùng Cha Mẹ Già Đi",
+    "subtitle": "",
+    "author": "Tất Khiếu Nam",
+    "category": "Văn học nước ngoài",
+    "keywords": [
+      "cùng cha mẹ già đi",
+      "tất khiếu nam"
+    ]
   }
 ]
