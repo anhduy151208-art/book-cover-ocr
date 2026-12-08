@@ -1,5 +1,5 @@
 """Tìm sách từ ảnh bìa: Tesseract + underthesea -> books.json -> AI Gemini (nếu cần) -> tra online."""
-import base64, html, io, json, os, re, traceback, unicodedata
+import base64, html, io, json, os, re, traceback, time, unicodedata
 from urllib.parse import quote_plus
 
 import gradio as gr
@@ -40,10 +40,10 @@ BOOKS = load_books()
 def read_tesseract(img):
     """Đọc từng lượt và trả chữ cộng dồn, để dừng sớm khi đã tìm ra sách."""
     g = ImageOps.autocontrast(img.convert("L"), cutoff=1)
-    g = g.resize((1000, int(g.height * 1000 / g.width)))
+    g = g.resize((900, int(g.height * 900 / g.width)))
     lines = []
     for im, psm in ((g, 3), (g, 11), (ImageOps.invert(g), 11)):
-        text = pytesseract.image_to_string(im, lang="vie", config=f"--psm {psm}", timeout=30)
+        text = pytesseract.image_to_string(im, lang="vie", config=f"--psm {psm}", timeout=20)
         lines += [l.strip() for l in text.splitlines() if len(plain(l)) >= 3]
         yield "\n".join(dict.fromkeys(lines))
 
@@ -156,11 +156,12 @@ def scan(img):
     title, author = read_gemini(img)
     text = ""
     if not title:
+        start = time.time()
         try:
             for text in read_tesseract(img):
                 found = match_local(text)
-                if found and found[0][0] >= 85:
-                    break
+                if (found and found[0][0] >= 85) or time.time() - start > 15:
+                    break  # đã tìm ra, hoặc quá lâu thì dừng
         except Exception:
             traceback.print_exc()
     clean = cover_text(text)
