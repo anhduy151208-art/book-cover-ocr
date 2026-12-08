@@ -131,34 +131,70 @@ def local_search(q, limit=12):
     return sorted(out, key=lambda x: (-x[0], x[1]["title"]))[:limit]
 
 
-def search_online(query):
+# ---------- Tra cứu online ----------
+def _google_books(q, lang=None):
+    """Một lần gọi Google Books. Ném lỗi nếu request thất bại."""
+    params = {"q": q, "maxResults": 10, "printType": "books"}
+    if lang:
+        params["langRestrict"] = lang
+    if BOOKS_KEY:
+        params["key"] = BOOKS_KEY
+    r = requests.get("https://www.googleapis.com/books/v1/volumes", params=params, timeout=8)
+    r.raise_for_status()
     out = []
-    try:
-        params = {"q": query, "maxResults": 5}
-        if BOOKS_KEY:
-            params["key"] = BOOKS_KEY
-        r = requests.get("https://www.googleapis.com/books/v1/volumes", params=params, timeout=8)
-        r.raise_for_status()
-        for item in r.json().get("items", []):
-            v = item.get("volumeInfo", {})
-            out.append({"title": v.get("title", ""), "author": ", ".join(v.get("authors", [])),
-                        "category": " · ".join(x for x in (v.get("publisher"), v.get("publishedDate", "")[:4]) if x),
-                        "link": v.get("infoLink", ""),
-                        "image": v.get("imageLinks", {}).get("thumbnail", "").replace("http://", "https://")})
-    except Exception as e:
-        print("Google Books lỗi:", type(e).__name__, getattr(getattr(e, "response", None), "status_code", ""))
+    for item in r.json().get("items", []):
+        v = item.get("volumeInfo", {})
+        out.append({"title": v.get("title", ""), "author": ", ".join(v.get("authors", [])),
+                    "category": " · ".join(x for x in (v.get("publisher"), v.get("publishedDate", "")[:4]) if x),
+                    "link": v.get("infoLink", ""),
+                    "image": v.get("imageLinks", {}).get("thumbnail", "").replace("http://", "https://")})
+    return out
+
+
+def _open_library(q):
+    r = requests.get("https://openlibrary.org/search.json", timeout=8,
+                     params={"q": q, "limit": 10, "fields": "key,title,author_name,cover_i,first_publish_year"})
+    r.raise_for_status()
+    return [{"title": d.get("title", ""), "author": ", ".join(d.get("author_name", [])[:3]),
+             "category": " · ".join(x for x in ("Open Library", str(d.get("first_publish_year") or "")) if x),
+             "link": "https://openlibrary.org" + d["key"] if d.get("key") else "",
+             "image": f"https://covers.openlibrary.org/b/id/{d['cover_i']}-M.jpg" if d.get("cover_i") else ""}
+            for d in r.json().get("docs", [])]
+
+
+def search_online(query, title="", author=""):
+    """Thử nhiều cách tìm trên Google Books (ưu tiên sách tiếng Việt), rồi mới dùng Open Library."""
+    if title:
+        variants = [f'intitle:"{title}"' + (f' inauthor:"{author}"' if author else ""),
+                    f"{title} {author}".strip(),
+                    title]
+    else:
+        variants = [query]
+    variants = list(dict.fromkeys(v for v in variants if v.strip()))
+
+    out = []
+    for q in variants:
+        for lang in ("vi", None):  # tiếng Việt trước, rồi mọi ngôn ngữ
+            try:
+                out = _google_books(q, lang)
+            except Exception as e:
+                print("Google Books lỗi:", type(e).__name__, getattr(getattr(e, "response", None), "status_code", ""))
+                out = []
+            if out:
+                break
+        if out:
+            break
+
     if not out:
-        try:
-            r = requests.get("https://openlibrary.org/search.json", timeout=8,
-                             params={"q": query, "limit": 5, "fields": "key,title,author_name,cover_i,first_publish_year"})
-            r.raise_for_status()
-            out = [{"title": d.get("title", ""), "author": ", ".join(d.get("author_name", [])[:3]),
-                    "category": " · ".join(x for x in ("Open Library", str(d.get("first_publish_year") or "")) if x),
-                    "link": "https://openlibrary.org" + d["key"] if d.get("key") else "",
-                    "image": f"https://covers.openlibrary.org/b/id/{d['cover_i']}-M.jpg" if d.get("cover_i") else ""}
-                   for d in r.json().get("docs", [])]
-        except Exception as e:
-            print("Open Library lỗi:", e)
+        for q in variants:
+            q = q.replace('intitle:"', "").replace('inauthor:"', "").replace('"', "")
+            try:
+                out = _open_library(q)
+            except Exception as e:
+                print("Open Library lỗi:", e)
+                out = []
+            if out:
+                break
     return out
 
 
@@ -197,16 +233,18 @@ def scan(img):
     clean = cover_text(text)
     local = match_local(text)
     if title:
-        query = f"{title} {author}"
-        score = lambda b: fuzz.token_sort_ratio(plain(title), plain(b["title"]))
+        query = f"{title} {author}".strip()
+        # token_set_ratio giúp khớp cả khi Google có thêm phụ đề sau tên sách
+        score = lambda b: max(fuzz.token_sort_ratio(plain(title), plain(b["title"])),
+                              0.9 * fuzz.token_set_ratio(plain(title), plain(b["title"])))
         local = [(score(b), b) for b in BOOKS if score(b) >= 80]
     else:
         query = local[0][1]["title"] if local else " ".join(sorted(clean.splitlines(), key=len, reverse=True)[:2])[:100]
         score = lambda b: title_score(b["title"], clean)
 
-    # Tra Google Books rồi đối chiếu tên sách với chữ trên bìa
+    # Tra online rồi đối chiếu tên sách với chữ trên bìa
     results = {}
-    for b in (search_online(query) if query.strip() else []):
+    for b in (search_online(query, title, author) if query.strip() else []):
         if score(b) >= 60:
             results.setdefault(plain(b["title"]), {**b, "match": score(b)})
     for sc, b in local:
@@ -228,7 +266,7 @@ def scan(img):
 
 
 def search(q):
-    """Tìm trong toàn bộ sách có sẵn + Google Books/Open Library; bỏ kết quả không liên quan."""
+    """Tìm trong toàn bộ sách có sẵn + Google Books/Open Library (cả theo tên, tác giả, chủ đề)."""
     q = (q or "").strip()
     key = plain(q)
     if len(key) < 2:
@@ -237,9 +275,11 @@ def search(q):
     for sc, b in local_search(q):
         results[plain(b["title"])] = {**b, "match": sc}
     for b in search_online(q):
+        if not b.get("title"):
+            continue
+        # Không loại kết quả online nữa để tìm được cả theo chủ đề/thể loại;
+        # điểm khớp chỉ dùng để sắp xếp.
         sc = fuzz.token_set_ratio(key, plain(f'{b["title"]} {b.get("author", "")}'))
-        if sc < 60 or not b.get("title"):
-            continue  # bỏ sách online không liên quan tới chữ đã gõ
         k = plain(b["title"])
         have = results.get(k, {})
         results[k] = {**b, **have, "match": max(sc, have.get("match", 0))}
