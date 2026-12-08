@@ -145,42 +145,82 @@ def _open_library(q):
 
 
 def search_online(query, title="", author=""):
-    """Thử nhiều cách tìm trên Google Books (ưu tiên sách tiếng Việt), rồi mới dùng Open Library."""
-    if title:
-        variants = [f'intitle:"{title}"' + (f' inauthor:"{author}"' if author else ""),
-                    f"{title} {author}".strip(),
-                    title]
-    else:
-        variants = [query]
-    variants = list(dict.fromkeys(v for v in variants if v.strip()))
+    """Tìm trên Google Books và Open Library bằng nhiều biến thể, gộp kết quả."""
+    base = (title or query or "").strip()
+    if not base:
+        return []
 
-    out = []
-    for q in variants:
-        for lang in ("vi", None):  # tiếng Việt trước, rồi mọi ngôn ngữ
+    # Tên gốc / tên thường gặp của một số sách có nhiều bản dịch.
+    aliases = {
+        "tra hoa nu": [
+            "La Dame aux camelias",
+            "La Dame aux camellias Alexandre Dumas",
+            "The Lady of the Camellias Alexandre Dumas",
+        ],
+    }
+
+    variants = [
+        f'intitle:"{base}"' + (f' inauthor:"{author}"' if author else ""),
+        f'"{base}"',
+        f"{base} {author}".strip(),
+        base,
+    ]
+    normalized = plain(base)
+    for alias_key, alias_queries in aliases.items():
+        if alias_key in normalized:
+            variants.extend(alias_queries)
+    variants = list(dict.fromkeys(q.strip() for q in variants if q and q.strip()))
+
+    found = {}
+
+    def add_books(items):
+        for book in items or []:
+            name = (book.get("title") or "").strip()
+            if not name:
+                continue
+            key = plain(name)
+            if not key:
+                continue
+            old = found.get(key, {})
+            # Giữ thông tin ảnh/link tốt hơn nếu một nguồn trả dữ liệu thiếu.
+            merged = {**book, **{k: v for k, v in old.items() if v}}
+            for field in ("author", "category", "link", "image"):
+                if not merged.get(field):
+                    merged[field] = book.get(field, "")
+            found[key] = merged
+
+    # Google Books: thử tiếng Việt trước, sau đó tìm không giới hạn ngôn ngữ.
+    for lang in ("vi", None):
+        for q in variants:
             try:
-                out = _google_books(q, lang)
+                add_books(_google_books(q, lang))
             except Exception as e:
                 response = getattr(e, "response", None)
                 print("Google Books lỗi:", type(e).__name__,
                       getattr(response, "status_code", ""),
-                      (getattr(response, "text", "") or str(e))[:500])
-                out = []
-            if out:
-                break
-        if out:
-            break
+                      (getattr(response, "text", "") or str(e))[:300])
 
-    if not out:
-        for q in variants:
-            q = q.replace('intitle:"', "").replace('inauthor:"', "").replace('"', "")
-            try:
-                out = _open_library(q)
-            except Exception as e:
-                print("Open Library lỗi:", type(e).__name__, str(e)[:500])
-                out = []
-            if out:
-                break
-    return out
+    # Open Library cũng được tìm độc lập, không chờ Google Books rỗng.
+    for q in variants:
+        clean_q = q.replace('intitle:"', "").replace('inauthor:"', "").replace('"', "")
+        try:
+            add_books(_open_library(clean_q))
+        except Exception as e:
+            print("Open Library lỗi:", type(e).__name__, str(e)[:300])
+
+    # Ưu tiên kết quả có tên gần với truy vấn; giới hạn số kết quả để giao diện gọn.
+    key = plain(base)
+    ranked = sorted(
+        found.values(),
+        key=lambda b: (
+            -max(
+                fuzz.token_set_ratio(key, plain(b.get("title", ""))),
+                fuzz.token_set_ratio(key, plain(b.get("title", "") + " " + b.get("author", ""))) * 0.9,
+            ),
+            b.get("title", "").lower(),
+        ),
+    )
+    return ranked[:20]
 
 
 # ---------- Hiển thị ----------
@@ -289,7 +329,7 @@ def search(q):
             {"title": f'Tìm "{q}" trên Google Books',
              "author": "Mở trang kết quả tìm kiếm sách",
              "category": "Tìm kiếm trực tiếp",
-             "link": f"https://books.google.com/books?vid=ISBN&jscmd=SearchWithinVolume2&q={encoded}"},
+             "link": f"https://books.google.com/books?q={encoded}"},
             {"title": f'Tìm "{q}" trên Google Books (web)',
              "author": "Mở kết quả tìm kiếm",
              "category": "Tìm kiếm trực tiếp",
