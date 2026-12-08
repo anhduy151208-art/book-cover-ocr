@@ -1,5 +1,6 @@
 """Tìm sách từ ảnh bìa: Tesseract + underthesea -> books.json -> AI Gemini (nếu cần) -> tra online."""
 import base64, html, io, json, os, re, traceback, unicodedata
+from urllib.parse import quote_plus
 
 import gradio as gr
 import pytesseract
@@ -8,6 +9,7 @@ from PIL import Image, ImageOps
 from rapidfuzz import fuzz
 from underthesea import chunk
 
+os.environ["OMP_THREAD_LIMIT"] = "1"  # Tesseract chạy nhanh hơn trên máy ít CPU
 GEMINI_KEY = os.environ.get("GEMINI_API_KEY")
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
 BOOKS_KEY = os.environ.get("GOOGLE_BOOKS_API_KEY")
@@ -24,8 +26,8 @@ def load_books():
     with open("books.json", encoding="utf-8") as f:
         books = json.load(f)
     try:  # 12 sách mẫu trong file cũ của nhóm (nếu còn)
-        from book_cover_ocr import SAMPLE_BOOKS
-        books += SAMPLE_BOOKS
+        import book_cover_ocr
+        books += book_cover_ocr.load_books()
     except Exception as e:
         print("Không nạp được sách mẫu:", e)
     return list({plain(b["title"]): b for b in books}.values())
@@ -36,13 +38,14 @@ BOOKS = load_books()
 
 # ---------- Đọc bìa ----------
 def read_tesseract(img):
+    """Đọc từng lượt và trả chữ cộng dồn, để dừng sớm khi đã tìm ra sách."""
     g = ImageOps.autocontrast(img.convert("L"), cutoff=1)
-    g = g.resize((1400, int(g.height * 1400 / g.width)))
+    g = g.resize((1000, int(g.height * 1000 / g.width)))
     lines = []
     for im, psm in ((g, 3), (g, 11), (ImageOps.invert(g), 11)):
-        text = pytesseract.image_to_string(im, lang="vie", config=f"--psm {psm}")
+        text = pytesseract.image_to_string(im, lang="vie", config=f"--psm {psm}", timeout=30)
         lines += [l.strip() for l in text.splitlines() if len(plain(l)) >= 3]
-    return "\n".join(dict.fromkeys(lines))
+        yield "\n".join(dict.fromkeys(lines))
 
 
 def keywords(text):
@@ -109,7 +112,9 @@ def search_online(query):
         for item in r.json().get("items", []):
             v = item.get("volumeInfo", {})
             out.append({"title": v.get("title", ""), "author": ", ".join(v.get("authors", [])),
-                        "category": "Google Books"})
+                        "category": " · ".join(x for x in (v.get("publisher"), v.get("publishedDate", "")[:4]) if x),
+                        "link": v.get("infoLink", ""),
+                        "image": v.get("imageLinks", {}).get("thumbnail", "").replace("http://", "https://")})
     except Exception as e:
         print("Google Books lỗi:", type(e).__name__, getattr(getattr(e, "response", None), "status_code", ""))
     if not out:
@@ -124,12 +129,25 @@ def search_online(query):
 
 
 # ---------- Hiển thị ----------
+def enrich(book):
+    """Lấy ảnh bìa và link Google Books cho sách trong dữ liệu."""
+    for g in search_online(f'{book["title"]} {book.get("author", "")}'):
+        if g.get("link") and fuzz.ratio(plain(book["title"]), plain(g["title"])) >= 80:
+            return {**book, "link": g["link"], "image": g.get("image", "")}
+    return book
+
+
 def show(heading, items=()):
     e = lambda s: html.escape(str(s or ""))
-    cards = "".join(
-        f'<div style="border:1px solid #8886;border-radius:12px;padding:14px;margin-top:10px">'
-        f'<b style="font-size:20px">{e(b.get("title"))}</b><br>👤 {e(b.get("author") or "(không rõ)")}'
-        f'<br><small>{e(b.get("category"))}</small></div>' for b in items)
+    cards = ""
+    for b in items:
+        link = b.get("link") or "https://www.google.com/search?tbm=bks&q=" + quote_plus(
+            f'{b.get("title", "")} {b.get("author", "")}')
+        pic = f'<img src="{e(b["image"])}" style="width:90px;border-radius:6px">' if b.get("image") else ""
+        cards += (f'<div style="display:flex;gap:14px;border:1px solid #8886;border-radius:12px;padding:14px;margin-top:10px">'
+                  f'{pic}<div><b style="font-size:20px">{e(b.get("title"))}</b><br>👤 {e(b.get("author") or "(không rõ)")}'
+                  f'<br><small>{e(b.get("category"))}</small><br>'
+                  f'<a href="{e(link)}" target="_blank" rel="noopener">📖 Xem trên Google Books</a></div></div>')
     return f"<h3>{e(heading)}</h3>{cards}"
 
 
@@ -137,22 +155,24 @@ def scan(img):
     if img is None:
         return show("Hãy tải ảnh bìa sách lên."), ""
     img = ImageOps.exif_transpose(img)
+    text, found = "", []
     try:
-        text = read_tesseract(img)
+        for text in read_tesseract(img):
+            found = match_local(text)
+            if found and found[0][0] >= 85:
+                break
     except Exception:
         traceback.print_exc()
-        text = ""
     note = f"Từ khóa: {', '.join(keywords(text))}\n\n{text}"
-    found = match_local(text)
     if found and found[0][0] >= 85:
-        return show("✅ Tìm thấy trong dữ liệu", [found[0][1]]), note
+        return show("✅ Tìm thấy trong dữ liệu", [enrich(found[0][1])]), note
 
     title, author = read_gemini(img)
     if title:
         note = f"AI đọc: {title} - {author}\n\n{note}"
         same = [b for b in BOOKS if fuzz.ratio(plain(title), plain(b["title"].split(':')[0])) >= 85]
         if same:
-            return show("✅ Tìm thấy trong dữ liệu", same[:1]), note
+            return show("✅ Tìm thấy trong dữ liệu", [enrich(same[0])]), note
         online = [b for b in search_online(f"{title} {author}")
                   if fuzz.ratio(plain(title), plain(b["title"])) >= 80]
         if online:
