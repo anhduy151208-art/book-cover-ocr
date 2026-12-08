@@ -1,0 +1,8 @@
+gradio>=4.44,<6
+pytesseract
+pillow
+requests
+rapidfuzz
+underthesea
+numpy
+opencv-python-headless
