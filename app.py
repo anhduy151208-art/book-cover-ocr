@@ -107,6 +107,30 @@ def match_local(text):
     return sorted([x for x in scored if x[0] >= 60], key=lambda x: (-x[0], -len(x[1]["title"])))[:3]
 
 
+def local_search(q, limit=12):
+    """Tìm trong toàn bộ books.json theo tên, phụ đề, tác giả, thể loại, từ khóa.
+    Không phân biệt dấu, cho phép gõ thiếu chữ hoặc đảo thứ tự từ."""
+    key = plain(q)
+    if len(key) < 2:
+        return []
+    out = []
+    for b in BOOKS:
+        fields = [b.get("title"), b.get("subtitle"), b.get("author"), b.get("category")] + list(b.get("keywords", []))
+        best = 0
+        for f in fields:
+            p = plain(f)
+            if not p:
+                continue
+            if f" {key} " in f" {p} ":
+                score = 100
+            else:
+                score = fuzz.token_set_ratio(key, p)
+            best = max(best, score)
+        if best >= 75:
+            out.append((best, b))
+    return sorted(out, key=lambda x: (-x[0], x[1]["title"]))[:limit]
+
+
 def search_online(query):
     out = []
     try:
@@ -125,10 +149,14 @@ def search_online(query):
         print("Google Books lỗi:", type(e).__name__, getattr(getattr(e, "response", None), "status_code", ""))
     if not out:
         try:
-            r = requests.get("https://openlibrary.org/search.json", params={"q": query, "limit": 5}, timeout=8)
+            r = requests.get("https://openlibrary.org/search.json", timeout=8,
+                             params={"q": query, "limit": 5, "fields": "key,title,author_name,cover_i,first_publish_year"})
             r.raise_for_status()
             out = [{"title": d.get("title", ""), "author": ", ".join(d.get("author_name", [])[:3]),
-                    "category": "Open Library"} for d in r.json().get("docs", [])]
+                    "category": " · ".join(x for x in ("Open Library", str(d.get("first_publish_year") or "")) if x),
+                    "link": "https://openlibrary.org" + d["key"] if d.get("key") else "",
+                    "image": f"https://covers.openlibrary.org/b/id/{d['cover_i']}-M.jpg" if d.get("cover_i") else ""}
+                   for d in r.json().get("docs", [])]
         except Exception as e:
             print("Open Library lỗi:", e)
     return out
@@ -141,12 +169,13 @@ def show(heading, items=(), tone="info"):
     for b in items:
         link = b.get("link") or "https://www.google.com/search?tbm=bks&q=" + quote_plus(
             f'{b.get("title", "")} {b.get("author", "")}')
+        site = "Open Library" if "openlibrary.org" in link else "Google Books"
         pic = (f'<img src="{e(b["image"])}" alt="">' if b.get("image") else
                f'<div class="noimg c{len(str(b.get("title"))) % 4}"><span>{e(b.get("title"))}</span></div>')
         match = f'<span class="pct">{b["match"]:.0f}% khớp</span>' if b.get("match") else ""
         cards += (f'<div class="card">{pic}<div><div class="ttl">{e(b.get("title"))}</div>'
                   f'<div>👤 {e(b.get("author") or "(không rõ)")}</div><div class="meta">{e(b.get("category"))}</div>'
-                  f'{match}<a href="{e(link)}" target="_blank" rel="noopener">Xem trên Google Books →</a></div></div>')
+                  f'{match}<a href="{e(link)}" target="_blank" rel="noopener">Xem trên {site} →</a></div></div>')
     return f'<div class="banner {tone}">{e(heading)}</div>{cards}'
 
 
@@ -199,17 +228,24 @@ def scan(img):
 
 
 def search(q):
+    """Tìm trong toàn bộ sách có sẵn + Google Books/Open Library; bỏ kết quả không liên quan."""
     q = (q or "").strip()
     key = plain(q)
     if len(key) < 2:
         return show("Hãy nhập tên sách hoặc tác giả.")
-    local = [b for b in BOOKS if key in plain(f'{b["title"]} {b.get("author", "")}')]
-    results = {plain(b["title"]): b for b in search_online(q)}
-    for b in local[:10]:
-        results[plain(b["title"])] = {**results.get(plain(b["title"]), {}), **b}
-    items = sorted(results.values(), key=lambda b: -fuzz.WRatio(key, plain(f'{b["title"]} {b.get("author", "")}')))
+    results = {}
+    for sc, b in local_search(q):
+        results[plain(b["title"])] = {**b, "match": sc}
+    for b in search_online(q):
+        sc = fuzz.token_set_ratio(key, plain(f'{b["title"]} {b.get("author", "")}'))
+        if sc < 60 or not b.get("title"):
+            continue  # bỏ sách online không liên quan tới chữ đã gõ
+        k = plain(b["title"])
+        have = results.get(k, {})
+        results[k] = {**b, **have, "match": max(sc, have.get("match", 0))}
+    items = sorted(results.values(), key=lambda b: (-b["match"], b["title"]))[:12]
     if not items:
-        return show("❓ Không tìm thấy.", tone="bad")
+        return show("❓ Không tìm thấy. Thử gõ ít từ hơn, hoặc chỉ gõ tên tác giả.", tone="bad")
     return show(f"📚 {len(items)} kết quả", items, "good")
 
 
@@ -246,6 +282,15 @@ THEME = gr.themes.Soft(primary_hue="orange", neutral_hue="stone", radius_size="l
                        ).set(**COLORS, **{k + "_dark": v for k, v in COLORS.items()})
 EMPTY = '<div class="banner">📷 Tải ảnh bìa lên rồi bấm “Quét bìa sách”.</div>'
 
+
+def show_clear():
+    return gr.update(visible=True)
+
+
+def hide_clear():
+    return gr.update(visible=False)
+
+
 with gr.Blocks(title="Tìm sách", css=CSS, theme=THEME, head=HEAD) as demo:
     gr.HTML(f'<div class="hero"><h1>📚 Tìm sách từ ảnh bìa</h1><p>Chụp bìa sách để tra cứu trên Google Books</p>'
             f'<span class="pill">{len(BOOKS)} sách có sẵn</span>'
@@ -257,18 +302,23 @@ with gr.Blocks(title="Tìm sách", css=CSS, theme=THEME, head=HEAD) as demo:
                 button = gr.Button("🔍 Quét bìa sách", variant="primary", size="lg")
             with gr.Column(scale=3):
                 result = gr.HTML(EMPTY)
+                clear_btn = gr.Button("🗑️ Xóa ảnh và kết quả", variant="secondary", visible=False)
                 manual = gr.Textbox(label="Không đúng? Gõ tên sách rồi nhấn Enter", placeholder="vd: Cùng cha mẹ già đi")
                 with gr.Accordion("Chữ đọc được", open=False):
                     raw = gr.Textbox(show_label=False, lines=6)
-        button.click(scan, image, [result, raw])
-        manual.submit(search, manual, result)
-        image.change(lambda: (EMPTY, "", ""), None, [result, raw, manual])
+        button.click(scan, image, [result, raw]).then(show_clear, None, clear_btn)
+        manual.submit(search, manual, result).then(show_clear, None, clear_btn)
+        clear_btn.click(lambda: (None, EMPTY, "", "", gr.update(visible=False)), None,
+                        [image, result, raw, manual, clear_btn])
+        image.change(lambda: (EMPTY, "", "", gr.update(visible=False)), None, [result, raw, manual, clear_btn])
     with gr.Tab("🔎 Tìm theo tên"):
-        query = gr.Textbox(label="Tên sách hoặc tác giả", placeholder="vd: Số đỏ")
+        query = gr.Textbox(label="Tên sách, tác giả hoặc thể loại", placeholder="vd: Số đỏ, Nguyễn Nhật Ánh, kỹ năng sống")
         search_button = gr.Button("Tìm", variant="primary")
         found_box = gr.HTML()
-        query.submit(search, query, found_box)
-        search_button.click(search, query, found_box)
+        clear_btn2 = gr.Button("🗑️ Xóa kết quả", variant="secondary", visible=False)
+        query.submit(search, query, found_box).then(show_clear, None, clear_btn2)
+        search_button.click(search, query, found_box).then(show_clear, None, clear_btn2)
+        clear_btn2.click(lambda: ("", "", gr.update(visible=False)), None, [query, found_box, clear_btn2])
 
 if __name__ == "__main__":
     demo.queue().launch(server_name="0.0.0.0", server_port=int(os.environ.get("PORT", 7860)))
