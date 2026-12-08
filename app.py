@@ -160,7 +160,10 @@ def search_online(query, title="", author=""):
             try:
                 out = _google_books(q, lang)
             except Exception as e:
-                print("Google Books lỗi:", type(e).__name__, getattr(getattr(e, "response", None), "status_code", ""))
+                response = getattr(e, "response", None)
+                print("Google Books lỗi:", type(e).__name__,
+                      getattr(response, "status_code", ""),
+                      (getattr(response, "text", "") or str(e))[:500])
                 out = []
             if out:
                 break
@@ -173,7 +176,7 @@ def search_online(query, title="", author=""):
             try:
                 out = _open_library(q)
             except Exception as e:
-                print("Open Library lỗi:", e)
+                print("Open Library lỗi:", type(e).__name__, str(e)[:500])
                 out = []
             if out:
                 break
@@ -242,7 +245,20 @@ def scan(img):
         return show("🤔 Có thể là một trong các cuốn sau", ranked, "maybe"), note
     if title:
         return show("🤖 AI đọc từ bìa, chưa xác minh được", [{"title": title, "author": author}], "maybe"), note
-    tip = "OCR chưa đọc rõ chữ trên bìa. Hãy chụp thẳng, đủ sáng hoặc gõ tên sách vào ô bên dưới."
+    tip = "OCR chưa đọc rõ chữ trên bìa. Bạn có thể tìm theo chữ đọc được hoặc nhập tên sách ở ô bên dưới."
+    if clean.strip():
+        encoded = quote_plus(clean[:120])
+        fallback = [
+            {"title": "Tìm phần chữ OCR đọc được trên Google Books",
+             "author": clean[:180],
+             "category": "Kết quả tìm kiếm dự phòng",
+             "link": f"https://www.google.com/search?tbm=bks&q={encoded}"},
+            {"title": "Tìm phần chữ OCR đọc được trên Open Library",
+             "author": clean[:180],
+             "category": "Kết quả tìm kiếm dự phòng",
+             "link": f"https://openlibrary.org/search?q={encoded}"}
+        ]
+        return show(f"⚠️ Chưa xác định chắc tên sách. {tip}", fallback, "maybe"), note
     return show(f"❓ Chưa nhận ra. {tip}", tone="bad"), note
 
 
@@ -266,7 +282,24 @@ def search(q):
         results[k] = {**b, **have, "match": max(sc, have.get("match", 0))}
     items = sorted(results.values(), key=lambda b: (-b["match"], b["title"]))[:12]
     if not items:
-        return show("❓ Không tìm thấy. Thử gõ ít từ hơn, hoặc chỉ gõ tên tác giả.", tone="bad")
+        # API có thể tạm thời không trả kết quả hoặc bị giới hạn truy cập.
+        # Vẫn cung cấp liên kết tìm kiếm trực tiếp để người dùng không bị cụt luồng.
+        encoded = quote_plus(q)
+        fallback = [
+            {"title": f'Tìm "{q}" trên Google Books',
+             "author": "Mở trang kết quả tìm kiếm sách",
+             "category": "Tìm kiếm trực tiếp",
+             "link": f"https://books.google.com/books?vid=ISBN&jscmd=SearchWithinVolume2&q={encoded}"},
+            {"title": f'Tìm "{q}" trên Google Books (web)',
+             "author": "Mở kết quả tìm kiếm",
+             "category": "Tìm kiếm trực tiếp",
+             "link": f"https://www.google.com/search?tbm=bks&q={encoded}"},
+            {"title": f'Tìm "{q}" trên Open Library',
+             "author": "Mở kết quả tìm kiếm",
+             "category": "Tìm kiếm trực tiếp",
+             "link": f"https://openlibrary.org/search?q={encoded}"}
+        ]
+        return show("⚠️ API chưa trả kết quả. Bạn vẫn có thể mở các nguồn tìm sách sau:", fallback, "maybe")
     return show(f"📚 {len(items)} kết quả", items, "good")
 
 
