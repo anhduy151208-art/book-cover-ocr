@@ -1,6 +1,0 @@
-services:
-  - type: web
-    name: book-cover-ocr
-    runtime: docker
-    plan: free
-    autoDeploy: false
