@@ -14,6 +14,8 @@ import time
 import traceback
 
 import gradio as gr
+import pytesseract
+from PIL import Image, ImageFilter, ImageOps
 
 try:
     import book_cover_ocr as bco
@@ -116,13 +118,28 @@ def clean_keywords(cands, limit=12):
     return out[:limit]
 
 
+def plain(s):
+    return bco.strip_accents(bco.normalize(s or ""))
+
+
+def really_on_cover(book, text):
+    """Chỉ nhận sách nếu tên sách hoặc tên tác giả thực sự xuất hiện trong chữ OCR."""
+    words = plain(text).split()
+    title = plain(book.get("title", "").split(":")[0]).split()
+    author = " ".join(plain(book.get("author", "")).split())
+    title_hit = bool(title) and sum(w in words for w in title) / len(title) >= 0.6
+    author_hit = len(author.split()) >= 2 and f" {author} " in f" {' '.join(words)} "
+    return title_hit or author_hit
+
+
 def search_pass(text, min_score):
     """Từ khóa = cụm danh từ (underthesea) + từng dòng chữ trên bìa (thường là tên sách/tác giả)."""
     nouns = bco.extract_keywords(text, k=12)
     lines = [l for l in text.splitlines() if 2 <= len(l.split()) <= 7]
     kws = clean_keywords(nouns + lines)
-    res = bco.search_books(kws, raw_text=text, books=BOOKS, top_k=5, min_score=min_score)
-    return kws, res
+    res = bco.search_books(kws, raw_text=text, books=BOOKS, top_k=20, min_score=min_score)
+    res = [r for r in res if really_on_cover(r["book"], text)]
+    return kws, res[:5]
 
 
 def merge_lines(a, b):
@@ -131,30 +148,57 @@ def merge_lines(a, b):
     return "\n".join(a.splitlines() + extra)
 
 
+def ocr_boost(img, lang="vie", min_conf=45):
+    """OCR bổ sung: phóng to, tăng tương phản, đảo màu (chữ sáng nền tối), bỏ từ tin cậy thấp."""
+    g = ImageOps.exif_transpose(img).convert("L")
+    s = 1400 / g.width
+    g = g.resize((1400, max(1, int(g.height * s))), Image.LANCZOS)
+    g = ImageOps.autocontrast(g, cutoff=1).filter(ImageFilter.SHARPEN)
+    lines, confs, seen = [], [], set()
+    for variant, psm in ((g, 3), (g, 11), (ImageOps.invert(g), 11)):
+        d = pytesseract.image_to_data(variant, lang=lang, config=f"--oem 1 --psm {psm}",
+                                      output_type=pytesseract.Output.DICT)
+        rows = {}
+        for i, w in enumerate(d["text"]):
+            w, c = w.strip(), float(d["conf"][i])
+            if c >= min_conf and any(ch.isalnum() for ch in w):
+                key = (d["block_num"][i], d["par_num"][i], d["line_num"][i])
+                rows.setdefault(key, []).append((w, c))
+        for row in rows.values():
+            line = " ".join(w for w, _ in row)
+            if len(line) >= 3 and line.lower() not in seen:
+                seen.add(line.lower())
+                lines.append(line)
+                confs += [c for _, c in row]
+    return {"text": "\n".join(lines), "confidence": sum(confs) / len(confs) if confs else 0.0}
+
+
 def recognize(img, fast, min_score):
     t0 = time.perf_counter()
     r1 = bco.extract_text_with_confidence(img, smart_retry=not fast)
     text, conf = r1["text"], r1["confidence"]
     t_ocr = time.perf_counter() - t0
-    if not text.strip():
+    if fast and not text.strip():
         return None
     t1 = time.perf_counter()
     kws, res = search_pass(text, min_score)
-    # Chưa chắc chắn -> OCR lần 2 kiểu "rải rác" (tốt cho chữ nghệ thuật), gộp dòng chữ rồi tìm lại
-    if not fast and (not res or res[0]["score"] < 85):
+    online_text = text
+    # Chưa chắc chắn -> OCR tăng cường, gộp dòng chữ rồi tìm lại
+    if not fast and (not res or res[0]["score"] < 90):
         t2 = time.perf_counter()
-        r2 = bco.extract_text_with_confidence(img, config=bco.SPARSE_CONFIG, smart_retry=False)
+        r2 = ocr_boost(img)
         t_ocr += time.perf_counter() - t2
         if r2["text"].strip():
-            merged = merge_lines(text, r2["text"])
-            kws2, res2 = search_pass(merged, min_score)
-            if res2 and (not res or res2[0]["score"] > res[0]["score"]):
-                text, kws, res = merged, kws2, res2
+            online_text = r2["text"]  # đã lọc chữ rác, dùng để tra online
+            text, conf = merge_lines(r2["text"], text), r2["confidence"]
+            kws, res = search_pass(text, min_score)
+    if not text.strip():
+        return None
     if res:  # giữ kết quả phụ chỉ khi gần với kết quả đầu và có từ khóa khớp thật
         top = res[0]["score"]
         res = [res[0]] + [r for r in res[1:] if r["score"] >= max(min_score, top - 15) and r["matched_keywords"]]
     if not res or res[0]["score"] < 75:  # không có hoặc kém chắc chắn -> tra online
-        online = online_fallback(text, min_score=min_score)
+        online = online_fallback(online_text, min_score=min_score)
         seen = {bco.normalize(x["book"]["title"]) for x in res}
         res = res + [x for x in online if bco.normalize(x["book"]["title"]) not in seen]
         res.sort(key=lambda x: x["score"], reverse=True)
