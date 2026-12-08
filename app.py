@@ -164,33 +164,36 @@ def local_search(q, limit=12):
 
 # ---------- Tra cứu online ----------
 def _google_books(q, lang=None):
-    params = {"q": q, "maxResults": 12, "printType": "books"}
+    """Tìm Google Books; lấy ảnh bìa tốt nhất có thể từ metadata/ISBN."""
+    params = {"q": q, "maxResults": 20, "printType": "books"}
     if lang:
         params["langRestrict"] = lang
     if BOOKS_KEY:
         params["key"] = BOOKS_KEY
-
     response = requests.get(
         "https://www.googleapis.com/books/v1/volumes",
-        params=params, timeout=(2.5, 5),
+        params=params, timeout=(2.5, 6),
         headers={"User-Agent": "BookCoverOCR/1.0"}
     )
     response.raise_for_status()
-
-    books = []
+    out = []
     for item in response.json().get("items", []):
         info = item.get("volumeInfo", {}) or {}
         images = info.get("imageLinks", {}) or {}
-        image = (images.get("thumbnail") or images.get("smallThumbnail")
-                 or images.get("medium") or images.get("large") or "")
+        image = (images.get("extraLarge") or images.get("large") or
+                 images.get("medium") or images.get("thumbnail") or
+                 images.get("smallThumbnail") or "")
         if image:
             image = image.replace("http://", "https://")
-        ids = info.get("industryIdentifiers", []) or []
-        isbn = next((x.get("identifier") for x in ids
+        identifiers = info.get("industryIdentifiers", []) or []
+        isbn = next((x.get("identifier") for x in identifiers
                      if x.get("type") in ("ISBN_13", "ISBN_10") and x.get("identifier")), "")
         if not image and isbn:
             image = f"https://covers.openlibrary.org/b/isbn/{quote_plus(isbn)}-M.jpg"
-        books.append({
+        if not image and item.get("id"):
+            image = ("https://books.google.com/books/content?id=" + quote_plus(item["id"])
+                     + "&printsec=frontcover&img=1&zoom=2&source=gbs_api")
+        out.append({
             "title": info.get("title", ""),
             "author": ", ".join(info.get("authors", [])),
             "category": " · ".join(x for x in (
@@ -199,61 +202,86 @@ def _google_books(q, lang=None):
             "link": info.get("infoLink", ""),
             "image": image,
         })
-    return books
+    return out
 
 
 def _open_library(q):
     response = requests.get(
         "https://openlibrary.org/search.json",
-        params={"q": q, "limit": 8,
-                "fields": "key,title,author_name,cover_i,first_publish_year"},
-        timeout=(2.5, 5),
-        headers={"User-Agent": "BookCoverOCR/1.0"}
+        params={"q": q, "limit": 15,
+                "fields": "key,title,author_name,cover_i,first_publish_year,isbn"},
+        timeout=(2.5, 6), headers={"User-Agent": "BookCoverOCR/1.0"}
     )
     response.raise_for_status()
-    return [{
-        "title": doc.get("title", ""),
-        "author": ", ".join(doc.get("author_name", [])[:3]),
-        "category": " · ".join(x for x in (
-            "Open Library", str(doc.get("first_publish_year") or "")
-        ) if x),
-        "link": "https://openlibrary.org" + doc["key"] if doc.get("key") else "",
-        "image": f"https://covers.openlibrary.org/b/id/{doc['cover_i']}-M.jpg"
-                 if doc.get("cover_i") else "",
-    } for doc in response.json().get("docs", [])]
+    out = []
+    for doc in response.json().get("docs", []):
+        cover = doc.get("cover_i")
+        isbn = (doc.get("isbn") or [None])[0]
+        image = (f"https://covers.openlibrary.org/b/id/{cover}-L.jpg" if cover else
+                 f"https://covers.openlibrary.org/b/isbn/{isbn}-L.jpg" if isbn else "")
+        out.append({
+            "title": doc.get("title", ""),
+            "author": ", ".join((doc.get("author_name") or [])[:3]),
+            "category": " · ".join(x for x in (
+                "Open Library", str(doc.get("first_publish_year") or "")
+            ) if x),
+            "link": "https://openlibrary.org" + doc["key"] if doc.get("key") else "",
+            "image": image,
+        })
+    return out
 
 
 @lru_cache(maxsize=256)
 def _search_online_cached(query):
-    """Mỗi truy vấn gọi hai nguồn cùng lúc, thay vì hàng loạt request tuần tự."""
-    base = query.strip()
+    """Tìm nhiều biến thể trên hai nguồn song song; cache theo từ khóa gốc."""
+    base = (query or "").strip()
     if not base:
         return ()
 
-    google_query = base
-    open_query = base
-    if "tra hoa nu" in plain(base):
-        # Tên nguyên tác giúp tìm đúng các ấn bản không ghi tên tiếng Việt.
-        google_query = '"La Dame aux camélias"'
-        open_query = "La Dame aux camélias Alexandre Dumas fils"
+    normalized = plain(base)
+    google_queries = [base, f'intitle:"{base}"']
+    open_queries = [base]
 
-    found = {}
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        jobs = [
-            pool.submit(_google_books, google_query),
-            pool.submit(_open_library, open_query),
-        ]
-        for job in jobs:
+    # Tên dịch và tên nguyên tác: luôn giữ cả truy vấn tiếng Việt, không thay thế nó.
+    aliases = {
+        "tra hoa nu": [
+            "La Dame aux camélias Alexandre Dumas fils",
+            'intitle:"La Dame aux camélias"',
+            "The Lady of the Camellias Alexandre Dumas",
+            "Camille Alexandre Dumas fils",
+        ],
+        "dame aux camelias": ["Trà hoa nữ Alexandre Dumas", "The Lady of the Camellias"],
+    }
+    for alias_key, values in aliases.items():
+        if alias_key in normalized:
+            google_queries.extend(values[:3])
+            open_queries.extend(values[:2])
+            break
+
+    # Tìm bản tiếng Việt trước nhưng vẫn có lượt không giới hạn ngôn ngữ.
+    jobs = []
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        for q in dict.fromkeys(google_queries):
+            jobs.append(("Google Books", q, pool.submit(_google_books, q)))
+        # Chỉ gọi thêm một truy vấn ngôn ngữ vi nếu query gốc có dấu tiếng Việt.
+        if any(ord(ch) > 127 for ch in base):
+            jobs.append(("Google Books vi", base, pool.submit(_google_books, base, "vi")))
+        for q in dict.fromkeys(open_queries):
+            jobs.append(("Open Library", q, pool.submit(_open_library, q)))
+
+        found = {}
+        for source, q, future in jobs:
             try:
-                books = job.result()
+                books = future.result()
             except Exception as exc:
-                print("Lỗi tra cứu sách:", type(exc).__name__, str(exc)[:180])
+                print(f"{source} lỗi [{q}]: {type(exc).__name__}: {str(exc)[:180]}")
                 continue
             for book in books or []:
                 title = (book.get("title") or "").strip()
-                key = plain(title)
-                if not key:
+                if not title:
                     continue
+                # Giữ các ấn bản khác tác giả/năm, nhưng gộp bản ghi trùng.
+                key = plain(title) + "|" + plain(book.get("author", ""))
                 previous = found.get(key, {})
                 merged = dict(previous)
                 for field, value in book.items():
@@ -261,17 +289,23 @@ def _search_online_cached(query):
                         merged[field] = value
                 found[key] = merged
 
-    return tuple(
-        sorted(found.values(),
-               key=lambda b: (not bool(b.get("image")), b.get("title", "").lower()))
-    )
+    # Xếp hạng theo tiêu đề trước, tác giả sau; ưu tiên kết quả có ảnh khi điểm ngang nhau.
+    ranked = sorted(found.values(), key=lambda b: (
+        -max(fuzz.token_set_ratio(normalized, plain(b.get("title", ""))),
+             0.82 * fuzz.token_set_ratio(normalized,
+                 plain(b.get("title", "") + " " + b.get("author", "")))),
+        not bool(b.get("image")), b.get("title", "").lower()
+    ))
+    return tuple(ranked[:40])
 
 
 def search_online(query, title="", author=""):
-    # Với OCR, ưu tiên tên sách đã nhận diện; nếu không có thì dùng từ khóa.
+    # Không bỏ mất tên gốc OCR; tác giả chỉ được dùng bổ sung nếu có.
     base = (title or query or "").strip()
     if not base:
         return []
+    if author and plain(author) not in plain(base):
+        base = f"{base} {author}".strip()
     return [dict(book) for book in _search_online_cached(base)]
 
 # ---------- Hiển thị ----------
@@ -374,7 +408,13 @@ def search(q):
         sc = fuzz.token_set_ratio(key, plain(f'{b["title"]} {b.get("author", "")}'))
         k = plain(b["title"])
         have = results.get(k, {})
-        results[k] = {**b, **have, "match": max(sc, have.get("match", 0))}
+        merged = dict(b)
+        merged.update({field: value for field, value in have.items() if value not in (None, "")})
+        if b.get("image") and not merged.get("image"):
+            merged["image"] = b["image"]
+        if b.get("link") and not merged.get("link"):
+            merged["link"] = b["link"]
+        results[k] = {**merged, "match": max(sc, have.get("match", 0))}
     items = sorted(results.values(), key=lambda b: (-b["match"], b["title"]))[:12]
     if not items:
         # API có thể tạm thời không trả kết quả hoặc bị giới hạn truy cập.
