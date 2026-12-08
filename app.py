@@ -1,5 +1,5 @@
 """Tìm sách từ ảnh bìa: Tesseract + underthesea -> books.json -> AI Gemini (nếu cần) -> tra online."""
-import html, json, os, re, sys, traceback, time, unicodedata
+import html, json, os, re, sys, traceback, time, unicodedata, threading, random, io
 from urllib.parse import quote_plus
 from functools import lru_cache
 from concurrent.futures import ThreadPoolExecutor
@@ -13,7 +13,13 @@ from rapidfuzz import fuzz
 sys.stdout.reconfigure(line_buffering=True)  # in log ra ngay trên Render
 os.environ["OMP_THREAD_LIMIT"] = "1"  # Tesseract chạy nhanh hơn trên máy ít CPU
 BOOKS_KEY = os.environ.get("GOOGLE_BOOKS_API_KEY")
-GEMINI_NOTE = "Gemini đã được tắt; ứng dụng dùng Tesseract OCR và tra cứu sách trực tuyến."
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
+# Circuit breaker: khi Google Books trả 429, tạm ngừng gọi để tránh bị khóa lâu hơn.
+_GOOGLE_PAUSE_UNTIL = 0.0
+_GOOGLE_LOCK = threading.Lock()
+_GOOGLE_COOLDOWN_SECONDS = int(os.environ.get("GOOGLE_BOOKS_COOLDOWN", "600"))
+GEMINI_NOTE = "Gemini chưa được cấu hình; ứng dụng dùng Tesseract OCR."
 
 
 def plain(s):
@@ -106,10 +112,65 @@ def keywords(text):
             lines.append(line)
     return lines[:8]
 
-def read_gemini(img):
-    """Tắt gọi Gemini; việc đọc bìa được chuyển sang Tesseract OCR."""
+def read_gemini(img, ocr_text=""):
+    """Gemini đọc bổ trợ khi Tesseract không đủ rõ; không thay thế OCR chính."""
     global GEMINI_NOTE
-    GEMINI_NOTE = "Gemini đã tắt; đang dùng Tesseract OCR."
+    if not GEMINI_API_KEY:
+        GEMINI_NOTE = "Gemini chưa bật: thiếu biến môi trường GEMINI_API_KEY; đang dùng Tesseract."
+        return "", ""
+
+    try:
+        # Thu nhỏ ảnh trước khi gửi để giảm thời gian và dung lượng request.
+        im = ImageOps.exif_transpose(img).convert("RGB")
+        im.thumbnail((1100, 1100), Image.Resampling.LANCZOS)
+        buffer = io.BytesIO()
+        im.save(buffer, format="JPEG", quality=82, optimize=True)
+        image_b64 = __import__("base64").b64encode(buffer.getvalue()).decode("ascii")
+
+        prompt = (
+            "Bạn là hệ thống nhận diện bìa sách. Hãy đọc chữ nhìn thấy trên ảnh bìa, "
+            "ưu tiên xác định CHÍNH XÁC tên sách và tác giả. Không đoán nếu không đủ căn cứ. "
+            "Kết quả OCR sơ bộ từ Tesseract (có thể sai): " + (ocr_text[:1200] or "(không đọc được)") + "\n"
+            "Chỉ trả về JSON đúng định dạng: {\"title\":\"tên sách hoặc chuỗi rỗng\","
+            "\"author\":\"tác giả hoặc chuỗi rỗng\","
+            "\"visible_text\":\"các chữ quan trọng đọc được\"}."
+        )
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
+        response = requests.post(
+            url, params={"key": GEMINI_API_KEY},
+            json={"contents": [{"parts": [
+                {"text": prompt},
+                {"inline_data": {"mime_type": "image/jpeg", "data": image_b64}}
+            ]}], "generationConfig": {"temperature": 0.1, "maxOutputTokens": 180}},
+            timeout=(3, 12)
+        )
+        if response.status_code == 429:
+            GEMINI_NOTE = "Gemini đang chạm giới hạn lượt gọi; kết quả dùng Tesseract."
+            print("Gemini 429: tạm bỏ qua lượt hỗ trợ OCR này.")
+            return "", ""
+        response.raise_for_status()
+        data = response.json()
+        candidates = data.get("candidates") or []
+        parts = (candidates[0].get("content", {}).get("parts", []) if candidates else [])
+        answer = "\n".join(part.get("text", "") for part in parts if part.get("text"))
+        answer = re.sub(r"^```(?:json)?\s*|\s*```$", "", answer.strip(), flags=re.I)
+        parsed = json.loads(answer)
+        title = str(parsed.get("title") or "").strip()
+        author = str(parsed.get("author") or "").strip()
+        # Tránh dùng câu trả lời chung chung như tên sách do mô hình tự suy đoán.
+        if len(plain(title)) < 2:
+            title = ""
+        GEMINI_NOTE = f"Gemini hỗ trợ đọc bìa bằng {GEMINI_MODEL}."
+        return title, author
+    except requests.Timeout:
+        GEMINI_NOTE = "Gemini phản hồi chậm; đang giữ kết quả Tesseract."
+        print("Gemini OCR timeout.")
+    except requests.RequestException as exc:
+        GEMINI_NOTE = "Gemini lỗi kết nối; đang giữ kết quả Tesseract."
+        print("Gemini OCR request lỗi:", str(exc)[:220])
+    except (ValueError, KeyError, TypeError, IndexError) as exc:
+        GEMINI_NOTE = "Gemini không trả được tên sách rõ ràng; đang dùng Tesseract."
+        print("Gemini OCR parse lỗi:", str(exc)[:220])
     return "", ""
 
 
@@ -164,20 +225,44 @@ def local_search(q, limit=12):
 
 # ---------- Tra cứu online ----------
 def _google_books(q, lang=None):
-    """Tìm Google Books; lấy ảnh bìa tốt nhất có thể từ metadata/ISBN."""
-    params = {"q": q, "maxResults": 20, "printType": "books"}
+    """Google Books có kiểm soát 429; trả [] thay vì làm hỏng toàn bộ tra cứu."""
+    global _GOOGLE_PAUSE_UNTIL
+    with _GOOGLE_LOCK:
+        if time.time() < _GOOGLE_PAUSE_UNTIL:
+            return []
+
+    params = {"q": q, "maxResults": 30, "printType": "books"}
     if lang:
         params["langRestrict"] = lang
     if BOOKS_KEY:
         params["key"] = BOOKS_KEY
-    response = requests.get(
-        "https://www.googleapis.com/books/v1/volumes",
-        params=params, timeout=(2.5, 6),
-        headers={"User-Agent": "BookCoverOCR/1.0"}
-    )
-    response.raise_for_status()
+    try:
+        response = requests.get(
+            "https://www.googleapis.com/books/v1/volumes",
+            params=params, timeout=(2.5, 7),
+            headers={"User-Agent": "BookCoverOCR/1.1"}
+        )
+        if response.status_code == 429:
+            retry_after = response.headers.get("Retry-After", "")
+            try:
+                cooldown = max(_GOOGLE_COOLDOWN_SECONDS, int(retry_after))
+            except (TypeError, ValueError):
+                cooldown = _GOOGLE_COOLDOWN_SECONDS
+            with _GOOGLE_LOCK:
+                _GOOGLE_PAUSE_UNTIL = max(_GOOGLE_PAUSE_UNTIL, time.time() + cooldown)
+            print(f"Google Books giới hạn 429; tạm nghỉ {cooldown}s. Chuyển sang Open Library.")
+            return []
+        response.raise_for_status()
+        data = response.json()
+    except requests.RequestException as exc:
+        print(f"Google Books lỗi [{q}]: {type(exc).__name__}: {str(exc)[:180]}")
+        return []
+    except (ValueError, json.JSONDecodeError) as exc:
+        print(f"Google Books JSON lỗi: {str(exc)[:160]}")
+        return []
+
     out = []
-    for item in response.json().get("items", []):
+    for item in data.get("items", []):
         info = item.get("volumeInfo", {}) or {}
         images = info.get("imageLinks", {}) or {}
         image = (images.get("extraLarge") or images.get("large") or
@@ -206,12 +291,19 @@ def _google_books(q, lang=None):
 
 
 def _open_library(q):
-    response = requests.get(
-        "https://openlibrary.org/search.json",
-        params={"q": q, "limit": 15,
-                "fields": "key,title,author_name,cover_i,first_publish_year,isbn"},
-        timeout=(2.5, 6), headers={"User-Agent": "BookCoverOCR/1.0"}
-    )
+    try:
+        response = requests.get(
+            "https://openlibrary.org/search.json",
+            params={"q": q, "limit": 20,
+                    "fields": "key,title,author_name,cover_i,first_publish_year,isbn"},
+            timeout=(2.5, 7), headers={"User-Agent": "BookCoverOCR/1.1"}
+        )
+    except requests.RequestException as exc:
+        print(f"Open Library lỗi [{q}]: {type(exc).__name__}: {str(exc)[:180]}")
+        return []
+    if response.status_code == 429:
+        print("Open Library giới hạn 429; bỏ qua nguồn này ở lượt hiện tại.")
+        return []
     response.raise_for_status()
     out = []
     for doc in response.json().get("docs", []):
@@ -258,14 +350,14 @@ def _search_online_cached(query):
             open_queries.extend(values[:2])
             break
 
-    # Tìm bản tiếng Việt trước nhưng vẫn có lượt không giới hạn ngôn ngữ.
+    # Một yêu cầu Google Books cho mỗi lượt tìm (maxResults cao); Open Library chạy song song.
+    # Nếu Google bị 429, circuit breaker tự bỏ qua trong thời gian cooldown.
     jobs = []
-    with ThreadPoolExecutor(max_workers=6) as pool:
-        for q in dict.fromkeys(google_queries):
-            jobs.append(("Google Books", q, pool.submit(_google_books, q)))
-        # Chỉ gọi thêm một truy vấn ngôn ngữ vi nếu query gốc có dấu tiếng Việt.
-        if any(ord(ch) > 127 for ch in base):
-            jobs.append(("Google Books vi", base, pool.submit(_google_books, base, "vi")))
+    google_query = base
+    if len(google_query) > 180:
+        google_query = google_query[:180].rsplit(" ", 1)[0]
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        jobs.append(("Google Books", google_query, pool.submit(_google_books, google_query)))
         for q in dict.fromkeys(open_queries):
             jobs.append(("Open Library", q, pool.submit(_open_library, q)))
 
@@ -280,7 +372,6 @@ def _search_online_cached(query):
                 title = (book.get("title") or "").strip()
                 if not title:
                     continue
-                # Giữ các ấn bản khác tác giả/năm, nhưng gộp bản ghi trùng.
                 key = plain(title) + "|" + plain(book.get("author", ""))
                 previous = found.get(key, {})
                 merged = dict(previous)
@@ -333,17 +424,21 @@ def scan(img):
     if img is None:
         return show("Hãy tải ảnh bìa sách lên."), ""
     img = ImageOps.exif_transpose(img)
-    title, author = read_gemini(img)
     text = ""
-    if not title:
-        start = time.time()
-        try:
-            for text in read_tesseract(img):
-                found = match_local(text)
-                if (found and found[0][0] >= 85):
-                    break  # đã tìm ra, hoặc quá lâu thì dừng
-        except Exception:
-            traceback.print_exc()
+    try:
+        for text in read_tesseract(img):
+            found = match_local(text)
+            if found and found[0][0] >= 88:
+                break  # OCR đủ chắc thì không gọi Gemini, tiết kiệm thời gian/API.
+    except Exception:
+        traceback.print_exc()
+
+    # Chỉ gọi Gemini khi OCR ngắn hoặc không khớp tốt với sách trong dữ liệu cục bộ.
+    local_probe = match_local(text)
+    needs_gemini = (len(plain(text)) < 14 or not local_probe or local_probe[0][0] < 82)
+    title, author = read_gemini(img, text) if needs_gemini else ("", "")
+    if not needs_gemini:
+        GEMINI_NOTE = "Tesseract đọc đủ rõ; bỏ qua Gemini để tăng tốc."
     clean = cover_text(text)
     local = match_local(text)
     if title:
@@ -483,7 +578,7 @@ def hide_clear():
 with gr.Blocks(title="Tìm sách", css=CSS, theme=THEME, head=HEAD) as demo:
     gr.HTML(f'<div class="hero"><h1>📚 Tìm sách từ ảnh bìa</h1><p>Chụp bìa sách để tra cứu trên Google Books</p>'
             f'<span class="pill">{len(BOOKS)} sách có sẵn</span>'
-            f'<span class="pill">Đọc bìa: Tesseract OCR</span></div>')
+            f'<span class="pill">Đọc bìa: Tesseract + Gemini hỗ trợ</span></div>')
     with gr.Tab("📷 Quét bìa"):
         with gr.Row(equal_height=False):
             with gr.Column(scale=2):
