@@ -141,7 +141,8 @@ def show(heading, items=(), tone="info"):
     for b in items:
         link = b.get("link") or "https://www.google.com/search?tbm=bks&q=" + quote_plus(
             f'{b.get("title", "")} {b.get("author", "")}')
-        pic = (f'<img src="{e(b["image"])}" alt="">' if b.get("image") else '<div class="noimg">📕</div>')
+        pic = (f'<img src="{e(b["image"])}" alt="">' if b.get("image") else
+               f'<div class="noimg c{len(str(b.get("title"))) % 4}"><span>{e(b.get("title"))}</span></div>')
         match = f'<span class="pct">{b["match"]:.0f}% khớp</span>' if b.get("match") else ""
         cards += (f'<div class="card">{pic}<div><div class="ttl">{e(b.get("title"))}</div>'
                   f'<div>👤 {e(b.get("author") or "(không rõ)")}</div><div class="meta">{e(b.get("category"))}</div>'
@@ -215,25 +216,37 @@ def search(q):
 CSS = """
 footer{display:none!important}
 .gradio-container{max-width:1040px!important;margin:auto!important}
-.hero{text-align:center;padding:32px 16px 8px}
-.hero h1{font-size:36px;font-weight:800;margin:0}
-.hero p{opacity:.65;margin:6px 0}
-.pill{display:inline-block;padding:3px 12px;border-radius:99px;font-size:13px;background:rgba(13,148,136,.14);margin:0 4px}
-.banner{padding:12px 16px;border-radius:12px;font-weight:600;background:rgba(13,148,136,.12);border-left:5px solid #0d9488}
-.banner.maybe{background:rgba(245,158,11,.14);border-color:#f59e0b}
-.banner.bad{background:rgba(239,68,68,.10);border-color:#ef4444}
-.card{display:flex;gap:16px;border-radius:16px;padding:16px;margin-top:12px;border:1px solid rgba(128,128,128,.22);box-shadow:0 4px 16px rgba(0,0,0,.07)}
-.card img,.card .noimg{width:84px;height:122px;object-fit:cover;border-radius:8px;flex:none}
-.card .noimg{display:flex;align-items:center;justify-content:center;font-size:34px;background:rgba(128,128,128,.12)}
-.card .ttl{font-size:19px;font-weight:700}.card .meta{opacity:.6;font-size:13px}
-.card a{display:inline-block;margin-top:8px;font-weight:600}
-.card .pct{display:inline-block;margin-right:10px;padding:1px 9px;border-radius:99px;background:rgba(13,148,136,.16);font-size:13px}
+.hero{padding:34px 36px;border-radius:24px;background:#1f3d36;margin-bottom:8px}
+.hero h1{font-family:'Playfair Display',serif;font-size:38px;margin:0;color:#fbf6ec!important}
+.hero p{margin:8px 0 14px;color:#cfded7!important;font-size:16px}
+.pill{display:inline-block;padding:4px 14px;border-radius:99px;font-size:13px;margin-right:8px;background:#ffffff1f;color:#fbf6ec}
+.banner{padding:12px 18px;border-radius:14px;font-weight:600;background:#e6efe9;color:#1f3d36}
+.banner.maybe{background:#fcefd5;color:#7a5200}
+.banner.bad{background:#fbe3dd;color:#8c2f1b}
+.card{display:flex;gap:20px;margin-top:14px;padding:18px;border-radius:18px;background:#fff;color:#26211c;box-shadow:0 6px 22px #3d2c1414}
+.card img,.card .noimg{width:96px;height:140px;border-radius:4px 10px 10px 4px;flex:none;object-fit:cover;box-shadow:4px 5px 12px #0003}
+.card .noimg{display:flex;align-items:center;justify-content:center;text-align:center;padding:8px;box-sizing:border-box;overflow:hidden;border-left:6px solid #0003}
+.card .noimg span{font-family:'Playfair Display',serif;font-size:13px;line-height:1.35;color:#fff}
+.c0{background:#9c3d2e}.c1{background:#2f5d50}.c2{background:#30486e}.c3{background:#8a6a24}
+.card .ttl{font-family:'Playfair Display',serif;font-size:22px;font-weight:700;line-height:1.3;margin-bottom:6px}
+.card .meta{color:#857b70;font-size:13px;margin:2px 0 10px}
+.card .pct{display:inline-block;margin-right:12px;padding:3px 11px;border-radius:99px;background:#e6efe9;color:#1f3d36;font-size:13px;font-weight:600}
+.card a{color:#b0492f!important;font-weight:600;text-decoration:none}
+@media(max-width:600px){.hero{padding:24px 20px}.hero h1{font-size:28px}.card{gap:14px;padding:14px}.card img,.card .noimg{width:74px;height:110px}}
 """
-THEME = gr.themes.Soft(primary_hue="teal", neutral_hue="slate", radius_size="lg",
-                       font=[gr.themes.GoogleFont("Be Vietnam Pro"), "sans-serif"])
+HEAD = '<link href="https://fonts.googleapis.com/css2?family=Playfair+Display:wght@600;700&display=swap" rel="stylesheet">'
+COLORS = {"body_background_fill": "#f7f1e6", "block_background_fill": "#fffdf9", "body_text_color": "#26211c",
+          "input_background_fill": "#ffffff", "button_primary_background_fill": "#b0492f",
+          "button_primary_background_fill_hover": "#93391f", "button_primary_text_color": "#ffffff",
+          "block_label_background_fill": "#efe6d6", "block_label_text_color": "#4a3f33",
+          "block_title_background_fill": "#efe6d6", "block_title_text_color": "#4a3f33",
+          "block_border_color": "#e8ddca"}
+THEME = gr.themes.Soft(primary_hue="orange", neutral_hue="stone", radius_size="lg",
+                       font=[gr.themes.GoogleFont("Be Vietnam Pro"), "sans-serif"]
+                       ).set(**COLORS, **{k + "_dark": v for k, v in COLORS.items()})
 EMPTY = '<div class="banner">📷 Tải ảnh bìa lên rồi bấm “Quét bìa sách”.</div>'
 
-with gr.Blocks(title="Tìm sách", css=CSS, theme=THEME) as demo:
+with gr.Blocks(title="Tìm sách", css=CSS, theme=THEME, head=HEAD) as demo:
     gr.HTML(f'<div class="hero"><h1>📚 Tìm sách từ ảnh bìa</h1><p>Chụp bìa sách để tra cứu trên Google Books</p>'
             f'<span class="pill">{len(BOOKS)} sách có sẵn</span>'
             f'<span class="pill">AI đọc bìa: {"bật" if GEMINI_KEY else "tắt"}</span></div>')
