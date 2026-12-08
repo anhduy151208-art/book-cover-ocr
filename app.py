@@ -65,7 +65,7 @@ BOOK_INDEX = bco.prepare_index(BOOKS)  # chuẩn hóa sẵn 1 lần, mỗi lần
 # Ngưỡng điểm tối thiểu để hiện kết quả tra online: dưới mức này gần như luôn là sách không liên quan.
 ONLINE_MIN_SCORE_OCR = 60
 ONLINE_MIN_SCORE_QUERY = 45
-MAX_PARALLEL_SCANS = int(os.environ.get("MAX_PARALLEL_SCANS", "2"))
+MAX_PARALLEL_SCANS = int(os.environ.get("MAX_PARALLEL_SCANS", "1"))  # gói free 512MB: 1 lượt OCR một lúc
 DEEP_READ = os.environ.get("DEEP_READ", "1") != "0"   # đọc kỹ toàn ảnh (tắt: DEEP_READ=0)
 MAX_IMAGE_SIDE = int(os.environ.get("MAX_IMAGE_SIDE", "1600"))
 
@@ -454,7 +454,8 @@ app.add_middleware(GZipMiddleware, minimum_size=800)
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 _scan_slots = asyncio.Semaphore(MAX_PARALLEL_SCANS)  # tránh nhiều ảnh cùng lúc làm tràn RAM gói free
 
-if os.environ.get("NO_WARMUP") != "1":
+# Làm nóng mô hình khi khởi động chỉ nên bật khi máy đủ RAM (đặt WARMUP=1). Gói free 512MB dễ bị hết RAM -> 502.
+if os.environ.get("WARMUP") == "1":
     threading.Thread(target=warmup, daemon=True).start()
 
 
