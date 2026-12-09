@@ -122,6 +122,19 @@ def match_local(text):
     return sorted([x for x in scored if x[0] >= 60], key=lambda x: (-x[0], -len(x[1]["title"])))[:3]
 
 
+def relevance(key, text):
+    """0-100: mức liên quan giữa từ khóa đã chuẩn hóa và một đoạn chữ.
+    Không dùng token_set_ratio vì nó cho 100 điểm khi đoạn chữ ngắn chỉ là tập con của từ khóa."""
+    p = plain(text)
+    if not p:
+        return 0
+    if f" {key} " in f" {p} ":
+        return 100
+    words, have = key.split(), p.split()
+    cover = 100 * sum(w in have for w in words) / len(words)  # bao nhiêu từ khóa có trong đoạn chữ
+    return max(fuzz.token_sort_ratio(key, p), 0.9 * cover if len(words) >= 2 else 0)
+
+
 def local_search(q, limit=12):
     """Tìm trong toàn bộ books.json theo tên, phụ đề, tác giả, thể loại, từ khóa.
     Không phân biệt dấu, cho phép gõ thiếu chữ hoặc đảo thứ tự từ."""
@@ -133,14 +146,7 @@ def local_search(q, limit=12):
         fields = [b.get("title"), b.get("subtitle"), b.get("author"), b.get("category")] + list(b.get("keywords", []))
         best = 0
         for f in fields:
-            p = plain(f)
-            if not p:
-                continue
-            if f" {key} " in f" {p} ":
-                score = 100
-            else:
-                score = fuzz.token_set_ratio(key, p)
-            best = max(best, score)
+            best = max(best, relevance(key, f))
         if best >= 75:
             out.append((best, b))
     return sorted(out, key=lambda x: (-x[0], x[1]["title"]))[:limit]
@@ -323,7 +329,7 @@ def search(q):
             continue
         # Không loại kết quả online nữa để tìm được cả theo chủ đề/thể loại;
         # điểm khớp chỉ dùng để sắp xếp.
-        sc = fuzz.token_set_ratio(key, plain(f'{b["title"]} {b.get("author", "")}'))
+        sc = max(relevance(key, b["title"]), relevance(key, f'{b["title"]} {b.get("author", "")}'))
         k = plain(b["title"])
         have = results.get(k, {})
         results[k] = {**b, **{kk: v for kk, v in have.items() if v}, "match": max(sc, have.get("match", 0))}
