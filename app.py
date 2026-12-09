@@ -263,6 +263,10 @@ def scan(img):
         return show("Hãy tải ảnh bìa sách lên."), ""
     img = ImageOps.exif_transpose(img)
     title, author = read_gemini(img)
+    if title.isupper():
+        title = title.title()  # "TRĂM NĂM CÔ ĐƠN" -> "Trăm Năm Cô Đơn"
+    if author.isupper():
+        author = author.title()
     text = ""
     if not title:
         start = time.time()
@@ -309,7 +313,8 @@ def scan(img):
     if ranked:
         return show("🤔 Có thể là một trong các cuốn sau", ranked, "maybe"), note
     if title:
-        return show("🤖 AI đọc từ bìa, chưa xác minh được", [{"title": title, "author": author}], "maybe"), note
+        return show("🤖 AI đọc từ bìa, chưa tra được online (kiểm tra GOOGLE_BOOKS_API_KEY)",
+                    [{"title": title, "author": author, "image": to_data_uri(img)}], "maybe"), note
     tip = ("Chụp thẳng, đủ sáng, hoặc gõ tên sách vào ô bên dưới." if GEMINI_KEY else
            "AI đang tắt nên chưa đọc được chữ viết tay hay chữ kiểu. Hãy gõ tên sách vào ô bên dưới.")
     return show(f"❓ Chưa nhận ra. {tip}", tone="bad"), note
