@@ -213,6 +213,28 @@ def search_online(query, title="", author=""):
     return out
 
 
+def find_cover(title, author=""):
+    """Tìm ảnh bìa thật từ Google Books rồi Open Library. Trả '' nếu không có."""
+    q = f"{title} {author}".strip()
+    for fn in (lambda: _google_books(q, None), lambda: _open_library(q)):
+        try:
+            for b in fn():
+                if b.get("image") and fuzz.token_set_ratio(plain(title), plain(b["title"])) >= 85:
+                    return b["image"]
+        except Exception as e:
+            print("find_cover lỗi:", e)
+    return ""
+
+
+def to_data_uri(img):
+    """Ảnh người dùng chụp, thu nhỏ, để dùng làm bìa dự phòng."""
+    im = img.convert("RGB")
+    im.thumbnail((400, 400))
+    buf = io.BytesIO()
+    im.save(buf, "JPEG", quality=80)
+    return "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode()
+
+
 # ---------- Hiển thị ----------
 def show(heading, items=(), tone="info"):
     e = lambda s: html.escape(str(s or ""))
@@ -265,8 +287,15 @@ def scan(img):
     for sc, b in local:
         key = plain(b["title"])
         online = results.get(key, {})
-        results[key] = {**online, **b, "match": max(sc, online.get("match", 0))}
+        results[key] = {**online, **{k: v for k, v in b.items() if v},  # trường rỗng không ghi đè
+                        "match": max(sc, online.get("match", 0))}
     ranked = sorted(results.values(), key=lambda b: (-b["match"], -len(b["title"])))[:3]
+
+    # Thiếu ảnh bìa: tìm thêm, rồi dùng ảnh người dùng chụp nếu là kết quả khớp chắc chắn
+    for i, b in enumerate(ranked):
+        if not b.get("image"):
+            b["image"] = find_cover(b["title"], b.get("author", "")) or (
+                to_data_uri(img) if i == 0 and b["match"] >= 85 else "")
 
     note = f"[Gemini] {GEMINI_NOTE}\n\n" + (f"AI đọc: {title} - {author}" if title else f"Từ khóa: {', '.join(keywords(text))}\n\n{text}")
     if ranked and ranked[0]["match"] >= 85:
@@ -297,7 +326,7 @@ def search(q):
         sc = fuzz.token_set_ratio(key, plain(f'{b["title"]} {b.get("author", "")}'))
         k = plain(b["title"])
         have = results.get(k, {})
-        results[k] = {**b, **have, "match": max(sc, have.get("match", 0))}
+        results[k] = {**b, **{kk: v for kk, v in have.items() if v}, "match": max(sc, have.get("match", 0))}
     items = sorted(results.values(), key=lambda b: (-b["match"], b["title"]))[:12]
     if not items:
         return show("❓ Không tìm thấy. Thử gõ ít từ hơn, hoặc chỉ gõ tên tác giả.", tone="bad")
